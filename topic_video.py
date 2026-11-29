@@ -35,7 +35,8 @@ import visual_ladder as vl        # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
-            "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": ""}
+            "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
+            "max_explainers": 2}
 REF_PREFIX = "REF "
 
 
@@ -109,7 +110,7 @@ footage, a real photo, or an AI image. Plan ONE video and answer with ONE JSON o
                   "sheet": "a precise visual description used to draw ONE reference image of it"} ],
  "scenes": [ {"visual": "ONE shot, described for an image model", "narration": "the voice-over for this shot",
               "refs": ["Short Name"], "stock": "3-6 word stock-footage search", "photo": "real-photo search or empty",
-              "people": ["Full Name"], "motion": 0} ]
+              "people": ["Full Name"], "motion": 0, "explainer": ""} ]
 }
 
 Rules:
@@ -142,7 +143,15 @@ Rules:
 - Never make a copyrighted character or a film/TV still the picture (Darth Vader, a cartoon lion, a superhero): show
   a symbolic real-world scene instead (a recording booth, a real lion at dawn).
 - motion: 0-3, how much the moment needs real movement (3 = it only works as moving video). Most scenes are 0 or 1.
-- Facts must be correct. Use the research notes; do not invent statistics, dates or quotes."""
+- Facts must be correct. Use the research notes; do not invent statistics, dates or quotes.
+{explainer_rule}"""
+
+EXPLAINER_RULE = """- explainer: "" for almost every scene. For AT MOST {max_exp} scene(s) whose narration explains HOW something works
+  - a mechanism, a process in steps, how parts combine or flow (never a person, a place, a date or an event) - set it to
+  {choices} and that scene is shown as a short 3D explainer animation instead of a photo. {hints} Still write that
+  scene's "visual" as a normal photo prompt (it is the fallback). Use it only where an animation explains better
+  than a photo; none at all is fine."""
+EXPLAINER_OFF = '- explainer: always "".'
 
 
 def research(topic):
@@ -161,13 +170,25 @@ def research(topic):
     return notes
 
 
-def plan(topic, minutes, target):
+def explainer_rule(explainer, c):
+    """The plan rule for 3D explainer scenes: explainer = "off", "auto" (DeepSeek picks the style) or a style name."""
+    import explainer as ex
+    names = list(ex.STYLES) if explainer == "auto" else [ex.normalize(explainer)] if ex.normalize(explainer) else []
+    if explainer == "off" or not names or int(c.get("max_explainers") or 0) <= 0:
+        return EXPLAINER_OFF
+    hints = " ".join(f'"{k}" = {ex.STYLES[k]["use"]}.' for k in names)
+    return (EXPLAINER_RULE.replace("{max_exp}", str(int(c["max_explainers"])))
+            .replace("{choices}", " or ".join(f'"{k}"' for k in names)).replace("{hints}", hints))
+
+
+def plan(topic, minutes, target, explainer="off"):
     c = cfg(target)
     words = int(round(float(minutes) * c["words_per_minute"]))
     w_lo, w_hi = c["scene_words"]
     n_scenes = max(3, round(words / ((w_lo + w_hi) / 2)))
     notes = research(topic)
-    rules = (PLAN_RULES.replace("{max_refs}", str(c["max_references"])).replace("{n_scenes}", str(n_scenes))
+    rules = (PLAN_RULES.replace("{explainer_rule}", explainer_rule(explainer, c))
+             .replace("{max_refs}", str(c["max_references"])).replace("{n_scenes}", str(n_scenes))
              .replace("{n_min}", str(max(3, int(n_scenes * 0.85)))).replace("{n_max}", str(int(n_scenes * 1.15) + 1))
              .replace("{w_lo}", str(w_lo)).replace("{w_hi}", str(w_hi)).replace("{words}", str(words)))
     ask_text = f"TOPIC (from the owner):\n{topic}\n\nRESEARCH NOTES:\n{notes}\n\nTarget length: {minutes} minutes."
@@ -367,9 +388,24 @@ def apply_people(p):
     return p
 
 
-def script_from_plan(p, veo_slots):
-    """The factory script (Section 2 template). The top `veo_slots` scenes by motion (>= 2) get [VIDEO]."""
-    ranked = sorted(range(len(p["scenes"])), key=lambda i: -int(p["scenes"][i].get("motion") or 0))
+def _explainer_of(s, allowed, used):
+    """The scene's explainer style when the plan asked for one, the owner's option allows it and the cap is not hit."""
+    import explainer as ex
+    k = ex.normalize(s.get("explainer"))
+    return k if k and k in allowed and len(used) < allowed[k] else None
+
+
+def script_from_plan(p, veo_slots, explainer="off", max_explainers=2):
+    """The factory script (Section 2 template). The top `veo_slots` scenes by motion (>= 2) get [VIDEO]; scenes the
+    plan marked as explainers (within the owner's option and the cap) get [STYLE:<name>]."""
+    import explainer as ex
+    names = [] if explainer == "off" else list(ex.STYLES) if explainer == "auto" else [ex.normalize(explainer)] if ex.normalize(explainer) else []
+    allowed, styled = {k: max_explainers for k in names}, {}
+    for i, s in enumerate(p["scenes"]):
+        k = _explainer_of(s, allowed, styled)
+        if k:
+            styled[i] = k
+    ranked = sorted((i for i in range(len(p["scenes"])) if i not in styled), key=lambda i: -int(p["scenes"][i].get("motion") or 0))
     video = {i for i in ranked[:veo_slots] if int(p["scenes"][i].get("motion") or 0) >= 2}
     paras = []
     for i, s in enumerate(p["scenes"]):
@@ -381,7 +417,7 @@ def script_from_plan(p, veo_slots):
             visual += " 16:9."   # an artist's rendition stays a drawing
         elif "16:9" not in visual:
             visual += " Cinematic, photorealistic, 16:9."
-        tag = "[VIDEO] " if i in video else ""
+        tag = "[VIDEO] " if i in video else f"[STYLE:{styled[i]}] " if i in styled else ""
         paras.append(f"{tag}{visual}\nNARRATION: {' '.join(str(s['narration']).split())}")
     return "\n\n".join(paras) + "\n", sorted(video)
 
@@ -390,7 +426,7 @@ def write_storyboard(text, target):
     """The files the factory's import writes too: the manifest the build reads and the TTS lines."""
     items = fg.parse_prompts_text(text)
     rows = fg.scene_plan(items)
-    scenes = [{"n": s["n"], "prompt_hash": s["hash"], "narration": s["narration"], "mode": s["mode"],
+    scenes = [{"n": s["n"], "prompt_hash": s["hash"], "narration": s["narration"], "mode": s["mode"], "style": s.get("style"),
                "extras": [{"asset": e["asset"], "prompt_hash": e["hash"]} for e in s.get("extras") or []]} for s in rows]
     t = Path(target)
     (t / "storyboard_manifest.json").write_text(json.dumps({"scene_count": len(scenes), "scenes": scenes, "ts": now()}),
@@ -399,16 +435,21 @@ def write_storyboard(text, target):
     return rows
 
 
-def cmd_plan(topic_file, minutes, target, allow_video=True):
+def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off"):
     topic = Path(topic_file).read_text(encoding="utf-8").strip()
     if not topic:
         raise SystemExit("empty topic")
     used, daily = veo_today(target)
     slots = max(0, daily - used) if allow_video else 0
     log(f"Veo clips today: {used} of {daily} used - this video may use up to {slots}")
-    p = apply_people(polish(plan(topic, minutes, target)))
-    text, video = script_from_plan(p, slots)
+    log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else f" (at most {cfg(target)['max_explainers']})"))
+    p = apply_people(polish(plan(topic, minutes, target, explainer)))
+    text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
     p["veo_scenes"] = [i + 1 for i in video]
+    p["explainer"] = explainer
+    p["explainer_scenes"] = [i + 1 for i, para in enumerate(text.strip().split("\n\n")) if para.startswith("[STYLE:")]
+    if p["explainer_scenes"]:
+        log(f"3D explainer scene(s): {', '.join(map(str, p['explainer_scenes']))}")
     t = Path(target)
     slug = _slug(p.get("title") or topic)
     (t / f"episode_{slug}.txt").write_text(text, encoding="utf-8")
@@ -430,6 +471,17 @@ def _set_video_tag(target, n, on):
     if 0 < n <= len(paras):
         para = re.sub(r"\[VIDEO\]\s*", "", paras[n - 1], count=1)
         paras[n - 1] = ("[VIDEO] " + para) if on else para
+    text = "\n\n".join(paras) + "\n"
+    (t / "flow_prompts.txt").write_text(text, encoding="utf-8")
+    return text
+
+
+def _drop_style_tag(target, n):
+    """Scene n loses its [STYLE:...] tag (its explainer could not be made): it becomes an ordinary photo scene."""
+    t = Path(target)
+    paras = re.split(r"\n\s*\n", (t / "flow_prompts.txt").read_text(encoding="utf-8").strip())
+    if 0 < n <= len(paras):
+        paras[n - 1] = re.sub(r"\[STYLE:[^\]]*\]\s*", "", paras[n - 1], count=1)
     text = "\n\n".join(paras) + "\n"
     (t / "flow_prompts.txt").write_text(text, encoding="utf-8")
     return text
@@ -780,6 +832,20 @@ def cmd_visuals(target):
         sc = dict(p["scenes"][i]) if i < len(p["scenes"]) else {}
         sc.update(narration=s["narration"], visual=s["prompt"])
         real = dict(sc, visual=sc["shot"]) if sc.get("shot") else sc   # stock and real photos: the shot as written
+        if s["mode"] == "explainer":   # [STYLE:<name>]: a 3D explainer made in code - no picture search, no Flow
+            import explainer as ex
+            if ex.have(t, meta, s):
+                log(f"[{n:02d}] already has its {s.get('style')} explainer")
+                continue
+            try:
+                ex.prepare(t, s, p.get("title", ""), meta, log=log)   # the beat's "fired" source shows as "explainer"
+                fg._save_meta(t, meta)
+                continue
+            except Exception as e:
+                log(f"[{n:02d}] explainer failed ({str(e)[:140]}) - the scene gets a photo instead")
+                text = _drop_style_tag(t, n)
+                text, rows_now = _rows(t)
+                s = next(r for r in rows_now if r["n"] == n)
         if _have(meta, t, s):
             log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
             continue
@@ -888,8 +954,13 @@ def main():
         del a[i:i + 2]
     no_video = "--no-video" in a
     a = [x for x in a if x != "--no-video"]
+    explainer = "off"
+    if "--explainer" in a:   # off | auto | paper-popup | glass-and-light
+        i = a.index("--explainer")
+        explainer = a[i + 1]
+        del a[i:i + 2]
     if a[:1] == ["plan"] and len(a) >= 3:
-        cmd_plan(a[1], a[2], target, allow_video=not no_video)
+        cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer)
     elif a[:1] == ["visuals"]:
         cmd_visuals(target)
     else:
