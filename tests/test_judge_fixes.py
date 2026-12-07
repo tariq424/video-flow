@@ -111,3 +111,10 @@ def test_content_box_finds_a_padded_picture(tmp_path):
     assert b and abs(b[0] - 460 / 1920) < 0.03 and abs(b[3] - 890 / 1080) < 0.03
     full = tmp_path / "full.jpg"; pic.resize((1920, 1080)).save(full)
     assert bm.content_box(full) is None
+
+
+def test_head_guard_slides_before_pulling_back_and_edges_are_held_inside():
+    t = bm.BPY_TEMPLATE
+    assert t.index("x += (cx - x) * 0.15") < t.index("z = min(z * 1.02, zmax)")   # slide first: a shot must not stand still
+    assert "max(0.01, sc[\"faces\"][1])" in t                                      # a head on the picture's edge
+    assert "push in as far as they allow" in t

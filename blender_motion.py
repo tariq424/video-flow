@@ -145,9 +145,15 @@ def keep(loc, rot, lens):
     cx, cy = (FB[0] + FB[2]) / 2, (FB[1] + FB[3]) / 2
     x, y, z = loc
     zmax = zdist(1.0, lens)
-    for _ in range(300):
-        x += (cx - x) * 0.08; y += (cy - y) * 0.08; z = min(z * 1.02, zmax)
+    # slide toward the heads at this distance first, and pull back only if they still do not fit - pulling back first
+    # sent every keyframe of a shot to the same widest framing and the shot stood still (scenes 2 and 9, 2026-12-07)
+    for _ in range(40):
+        x += (cx - x) * 0.15; y += (cy - y) * 0.15
         p = safe((x, y, z), rot, lens)
+        if contains(p, rot, lens): return p
+    for _ in range(200):
+        z = min(z * 1.02, zmax)
+        p = safe((cx, cy, z), rot, lens)
         if contains(p, rot, lens): return p
     return safe((cx, cy, zmax), rot, lens)
 
@@ -192,7 +198,9 @@ for k, sc in enumerate(cfg["scenes"], 1):
 
     FB = None
     if sc.get("faces"):
-        a = sc["faces"]   # image fractions -> plane coordinates (image top = +y)
+        # image fractions -> plane coordinates (image top = +y); a head touching the picture's edge is held 1% inside it,
+        # or the frame could only contain it exactly on the edge and every keyframe collapsed to one framing
+        a = [max(0.01, sc["faces"][0]), max(0.01, sc["faces"][1]), min(0.99, sc["faces"][2]), min(0.99, sc["faces"][3])]
         FB = ((a[0] - 0.5) * IMG_W, (0.5 - a[3]) * IMG_H, (a[2] - 0.5) * IMG_W, (0.5 - a[1]) * IMG_H)
 
     f0, f1 = 1, sc["frames"]
@@ -256,6 +264,14 @@ for k, sc in enumerate(cfg["scenes"], 1):
     cam.location = keep(safe(tuple(cam.location), rot0, lens0), rot0, lens0)
     if f_end_loc is not None:
         f_end_loc = keep(safe(f_end_loc, rot1, lens1), rot1, lens1)
+    if FB and f_end_loc is not None and f_end_lens is None and             sum((a - b) ** 2 for a, b in zip(f_end_loc, tuple(cam.location))) ** 0.5 < 0.02 * cam.location[2]:
+        s0 = tuple(cam.location)
+        for f in (0.90, 0.94, 0.97):   # the heads left no room for the designed move: push in as far as they allow
+            e = keep(safe((s0[0], s0[1], s0[2] * f), rot1, lens1), rot1, lens1)   # slides to stay on the heads
+            if contains(e, rot1, lens1) and e[2] < s0[2] * 0.99: f_end_loc = e; break
+        else:
+            st = keep(safe((s0[0], s0[1], s0[2] * 1.08), rot0, lens0), rot0, lens0)   # or start a little wider
+            if contains(st, rot0, lens0) and abs(st[2] - s0[2]) > 0.01 * s0[2]: cam.location = st
     end_for_log = f_end_loc if f_end_loc is not None else tuple(cam.location)
     if f_end_loc is None and f_end_lens is not None:
         if not inside(end_for_log, rot1, lens1):     # lens change alone can't leave the image
