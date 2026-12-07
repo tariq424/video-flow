@@ -884,6 +884,21 @@ def cmd_visuals(target):
             flow_n.append(n)
             continue
         log(f"[{n:02d}] {s['narration'][:70]}...")
+        photo_tried = False
+        if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
+            photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
+            cand = t / f"scene_{n:02d}_archive_photo.jpg"
+            c = vl.real_photo(real, cand, ask)
+            if c and cand.is_file():
+                if s["mode"] == "video":
+                    text = _set_video_tag(t, n, False)
+                    text, rows_now = _rows(t)
+                    s = next(r for r in rows_now if r["n"] == n)
+                os.replace(cand, t / s["asset"])
+                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
+                credits.append(c["credit"])
+                continue
+            if cand.is_file(): cand.unlink()
         c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
         if c:
             if s["mode"] != "video":
@@ -903,7 +918,7 @@ def cmd_visuals(target):
             text = _set_video_tag(t, n, False)
             text, rows_now = _rows(t)
             s = next(r for r in rows_now if r["n"] == n)
-        c = vl.real_photo(real, t / s["asset"], ask)
+        c = None if photo_tried else vl.real_photo(real, t / s["asset"], ask)
         if c:
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
             credits.append(c["credit"])
