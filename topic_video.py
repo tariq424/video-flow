@@ -842,6 +842,17 @@ def cmd_visuals(target):
     used, daily = veo_today(t)
     log(f"visuals: {len(rows)} scenes; Veo today {used} of {daily}")
     ladder = {}   # per beat: what each rung tried and which one fired (the review page shows it above the scrubber)
+    # the judge holds pictures to the story's own era; no source is used twice (pictures kept from an earlier run count)
+    vl.ERA = vl.story_era(" ".join([str(p.get("topic") or ""), str(p.get("title") or ""), str(p.get("brief") or "")]
+                                   + [str(r["narration"]) for r in rows]))
+    vl.USED = set()
+    for s in rows:
+        if _have(meta, t, s):
+            rec = meta.get(s["asset"]) or {}
+            for c in (rec, rec.get("open") or {}):
+                vl.claim(c)
+    if vl.ERA:
+        log(f"visuals: pictures must look like {vl.ERA}")
     for s in rows:
         n, i = s["n"], s["n"] - 1
         vl.TRACE = []                 # a fresh list per beat; visual_ladder.log appends to the current one

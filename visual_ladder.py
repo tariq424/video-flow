@@ -66,18 +66,58 @@ DESCRIBE = """Look at this picture and reply with ONLY JSON:
 JUDGE = """A documentary video needs a picture for this shot.
 SHOT: "{shot}"
 NARRATION over it: "{narration}"
-A candidate picture shows: "{seen}"
+{era}A candidate picture shows: "{seen}"
 Could a viewer accept this picture as the shot? The same kind of subject and setting is enough; it need not match every
-detail. Reject it only when it shows something clearly different, the wrong era (e.g. modern gear in a historical story),
-or the wrong mood. Reply with ONLY JSON: {{"fits": "yes" or "no", "why": "max 12 words"}}"""
+detail. Reject it when:
+- it shows something clearly different, or a different MOMENT of the story than this narration describes (a landing is
+  not a moonwalk, a launch is not a splashdown, a view from orbit is not a docking);
+- it is the wrong era: ships, aircraft, spacecraft, vehicles, equipment, clothing or technology that look newer than
+  the time of the story;
+- it has the wrong mood.
+Reply with ONLY JSON: {{"fits": "yes" or "no", "why": "max 12 words"}}"""
+
+# 2026-12-07, the Gemini judge on the Apollo render: a 2009 orbital photo stood in for the 1969 docking and a modern
+# capsule and warship for the splashdown. The judge now knows the story's era (ERA, set per video from its own years)
+# and the moment, and no source - a stock clip, a photo, an archive item - is used for two scenes of one video (USED).
+ERA = ""
+USED = set()
+
+
+def story_era(text, now_year=None):
+    """'1969' / '1961-1972' when every year the story names is at least 15 years ago; '' otherwise (a present-day
+    story, or no years at all - the judge then has no era to hold pictures to)."""
+    import time as _t
+    ys = sorted({int(y) for y in re.findall(r"\b(1[5-9]\d\d|20\d\d)\b", str(text or ""))})
+    if not ys or ys[-1] > (now_year or int(_t.strftime("%Y"))) - 15:
+        return ""
+    return str(ys[0]) if ys[0] == ys[-1] else f"{ys[0]}-{ys[-1]}"
+
+
+def source_key(c):
+    """One id per source: the page URL in its credit, else its page / file / download URL (query dropped)."""
+    urls = re.findall(r"https?://[^)\s]+", str((c or {}).get("credit") or ""))   # the last link in a credit line
+    k = urls[-1] if urls else str((c or {}).get("page") or (c or {}).get("url") or (c or {}).get("file") or "")
+    return k.split("?")[0].rstrip("/").lower()
+
+
+def taken(c):
+    k = source_key(c)
+    return bool(k) and k in USED
+
+
+def claim(c):
+    k = source_key(c)
+    if k:
+        USED.add(k)
 
 
 def _yes(v):
     return str(v).strip().lower() in ("true", "yes", "1")
 
 
-def check(image_path, narration, shot=""):
+def check(image_path, narration, shot="", era=None):
     """-> (ok, reason). Fails closed: a picture that cannot be described or judged is not used."""
+    era = ERA if era is None else era
     try:
         b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
         # GPU interlock (owner, 2026-11-23): the shared GPU lock (Video Studio's) is held only for this one look, and
@@ -109,7 +149,8 @@ def check(image_path, narration, shot=""):
     for _ in range(2):   # DeepSeek now and then returns an empty answer: ask once more
         try:
             reply = ask(JUDGE.format(shot=re.sub(r"\(Same .*?\)", "", shot or narration)[:500].replace('"', "'"),
-                                     narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'")), max_tokens=2000)
+                                     narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"),
+                                     era=f"The story happens in {era}.\n" if era else ""), max_tokens=2000)
             v = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])
             break
         except Exception as e:
@@ -187,7 +228,7 @@ def stock_video(scene, out_mp4, ask, tmp):
     q = scene.get("stock") or ""
     if not q or not (_key("pexels_api_key") or _key("pixabay_api_key")):
         return None
-    cands = _rank(_pexels(q) + _pixabay(q), scene["narration"], ask)[:3]
+    cands = [c for c in _rank(_pexels(q) + _pixabay(q), scene["narration"], ask) if not taken(c)][:3]
     for c in cands:
         try:
             data = requests.get(c["url"], headers=UA, timeout=180).content
@@ -200,6 +241,7 @@ def stock_video(scene, out_mp4, ask, tmp):
             ok, why = check(fr, scene["narration"], scene.get("visual", ""))
             log(f"    stock {c['src']}: {why}")
             if ok:
+                claim(c)
                 return c
         except Exception as e:
             log(f"    stock {c['src']}: {str(e)[:80]}")
@@ -266,7 +308,7 @@ def real_photo(scene, out_jpg, ask):
     cands = _openverse(q) or []
     if len(cands) < 3:
         cands += _commons(q)
-    for c in _rank(cands, scene["narration"], ask)[:3]:
+    for c in [c for c in _rank(cands, scene["narration"], ask) if not taken(c)][:3]:
         try:
             r = requests.get(c["url"], headers=UA, timeout=60)
             if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
@@ -276,6 +318,7 @@ def real_photo(scene, out_jpg, ask):
             ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""))
             log(f"    photo {c['src']}: {why}")
             if ok:
+                claim(c)
                 return c
         except Exception as e:
             log(f"    photo {c['src']}: {str(e)[:80]}")

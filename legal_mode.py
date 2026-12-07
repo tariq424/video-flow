@@ -186,7 +186,8 @@ def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0, checker=N
     """A licence-checked archive clip or photo for scene n, before the ladder, that passes the picture check.
     -> the item used, or None."""
     t = Path(t)
-    for x in rank(_items(t, n), s)[:tries]:
+    import visual_ladder as vl
+    for x in [x for x in rank(_items(t, n), s) if not vl.taken(x)][:tries]:   # never an item another scene uses
         try:
             if x["kind"] == "video" and s["mode"] != "explainer":
                 src = x.get("local") or (x["file"] if not str(x.get("src", "")).startswith("YouTube") else "")
@@ -209,6 +210,7 @@ def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0, checker=N
                 sv = next(r_ for r_ in rows_of(t) if r_["n"] == n)
                 save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, out.read_bytes(), "stock")
                 meta[sv["asset"]]["open"] = x
+                vl.claim(x)
                 log(f"[{n:02d}] archive clip ({x.get('license_name')}): {x.get('title')}")
                 return x
             if x["kind"] == "photo" and s["asset"].endswith(".jpg"):
@@ -221,6 +223,7 @@ def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0, checker=N
                 if not _fits(t / s["asset"], s, x, checker):
                     (t / s["asset"]).unlink(missing_ok=True); continue
                 meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "open": x}
+                vl.claim(x)
                 log(f"[{n:02d}] archive photo ({x.get('license_name')}): {x.get('title')}")
                 return x
         except Exception as e:
