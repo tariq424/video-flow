@@ -177,7 +177,7 @@ def _fits(path, s, x, checker):
     if checker is None:
         import visual_ladder as vl
         checker = vl.check
-    ok, why = checker(path, s.get("narration", ""), s.get("shot") or s.get("prompt", ""))
+    ok, why = checker(path, s.get("narration", ""), s.get("shot") or "")   # the plain shot, never the sketch-style prompt
     log(f"    archive {x.get('src')}: {why} ({str(x.get('title'))[:50]})")
     return ok
 
@@ -197,8 +197,9 @@ def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0, checker=N
                                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)],
                                    capture_output=True, timeout=600)
                 if r.returncode or not out.is_file() or out.stat().st_size < 50000: continue
-                fr = t / f"scene_{n:02d}_archive_check.jpg"
-                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "2", "-i", str(out), "-frames:v", "1", "-q:v", "3", str(fr)],
+                fr = t / f"scene_{n:02d}_archive_check.jpg"   # archive films open on a slate / colour bars: look further in
+                at = max(2.0, min(float(x.get("dur") or 0) * 0.3, max_clip * 0.6))
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{at:.1f}", "-i", str(out), "-frames:v", "1", "-q:v", "3", str(fr)],
                                capture_output=True)
                 good = fr.is_file() and _fits(fr, s, x, checker)
                 fr.unlink(missing_ok=True)

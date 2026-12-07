@@ -866,7 +866,7 @@ def cmd_visuals(target):
         if _have(meta, t, s):
             log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
             continue
-        if p.get("legal") and lm.take(t, n, s, meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
+        if p.get("legal") and lm.take(t, n, dict(s, shot=real.get("visual")), meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
             continue   # a licence-checked public-domain / CC archive clip or photo
         if _refs_of(p, i):
             log(f"[{n:02d}] recurring character/place -> Flow")
