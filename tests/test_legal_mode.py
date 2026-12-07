@@ -49,9 +49,12 @@ def test_take_uses_a_licensed_photo_before_the_ladder(tmp_path):
                                                               "license": "pd", "license_name": "Public domain"}]}), encoding="utf-8")
     meta = {}
     s = {"n": 1, "asset": "scene_01.jpg", "hash": "h", "mode": "still", "narration": "Eagle sat on the Moon as Neil Armstrong stepped out"}
-    x = lm.take(tmp_path, 1, s, meta, None, None, None)
+    yes = lambda *a: (True, "ok")
+    assert lm.take(tmp_path, 1, s, {}, None, None, None, checker=lambda *a: (False, "does not fit")) is None
+    assert not (tmp_path / "scene_01.jpg").exists()
+    x = lm.take(tmp_path, 1, s, meta, None, None, None, checker=yes)
     assert x and x["file"] == "u" and (tmp_path / "scene_01.jpg").is_file() and meta["scene_01.jpg"]["open"]["license"] == "pd"
-    assert lm.take(tmp_path, 2, dict(s, n=2, asset="scene_02.jpg"), meta, None, None, None) is None
+    assert lm.take(tmp_path, 2, dict(s, n=2, asset="scene_02.jpg"), meta, None, None, None, checker=yes) is None
 
 
 def test_brief_tags_are_normalised():

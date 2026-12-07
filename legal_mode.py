@@ -171,10 +171,22 @@ def rank(items, s):
     return [x for sc, x in sorted(scored, key=lambda z: z[0], reverse=True) if sc[0] > 0]
 
 
-def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0):
-    """A licence-checked archive clip or photo for scene n, before the ladder. -> the item used, or None."""
+def _fits(path, s, x, checker):
+    """The factory's own picture check (local vision describes, DeepSeek judges) - an archive item must SHOW what the
+    scene says, not just share a name (2026-12-07: a 2009 portrait for the 1202 alarm, EVA training for the first step)."""
+    if checker is None:
+        import visual_ladder as vl
+        checker = vl.check
+    ok, why = checker(path, s.get("narration", ""), s.get("shot") or s.get("prompt", ""))
+    log(f"    archive {x.get('src')}: {why} ({str(x.get('title'))[:50]})")
+    return ok
+
+
+def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0, checker=None, tries=3):
+    """A licence-checked archive clip or photo for scene n, before the ladder, that passes the picture check.
+    -> the item used, or None."""
     t = Path(t)
-    for x in rank(_items(t, n), s):
+    for x in rank(_items(t, n), s)[:tries]:
         try:
             if x["kind"] == "video" and s["mode"] != "explainer":
                 src = x.get("local") or (x["file"] if not str(x.get("src", "")).startswith("YouTube") else "")
@@ -185,6 +197,13 @@ def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0):
                                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)],
                                    capture_output=True, timeout=600)
                 if r.returncode or not out.is_file() or out.stat().st_size < 50000: continue
+                fr = t / f"scene_{n:02d}_archive_check.jpg"
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "2", "-i", str(out), "-frames:v", "1", "-q:v", "3", str(fr)],
+                               capture_output=True)
+                good = fr.is_file() and _fits(fr, s, x, checker)
+                fr.unlink(missing_ok=True)
+                if not good:
+                    out.unlink(missing_ok=True); continue
                 if s["mode"] != "video": set_video(t, n, True)
                 sv = next(r_ for r_ in rows_of(t) if r_["n"] == n)
                 save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, out.read_bytes(), "stock")
@@ -198,6 +217,8 @@ def take(t, n, s, meta, save_asset, set_video, rows_of, max_clip=20.0):
                 im = Image.open(io.BytesIO(data)).convert("RGB")
                 if im.width < 900: continue
                 im.save(t / s["asset"], "JPEG", quality=92)
+                if not _fits(t / s["asset"], s, x, checker):
+                    (t / s["asset"]).unlink(missing_ok=True); continue
                 meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "open": x}
                 log(f"[{n:02d}] archive photo ({x.get('license_name')}): {x.get('title')}")
                 return x
