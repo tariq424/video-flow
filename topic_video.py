@@ -881,6 +881,7 @@ def cmd_visuals(target):
             sv = next(r for r in rows_now if r["n"] == n)
             data = (t / f"scene_{n:02d}.mp4").read_bytes()
             fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "stock")
+            meta[sv["asset"]]["credit"] = c["credit"]   # kept with the scene: a later rebuild still credits it
             credits.append(c["credit"])
             continue
         if s["mode"] == "video" and used < daily:
@@ -893,7 +894,7 @@ def cmd_visuals(target):
             s = next(r for r in rows_now if r["n"] == n)
         c = vl.real_photo(real, t / s["asset"], ask)
         if c:
-            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now()}
+            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
             credits.append(c["credit"])
             continue
         if vl.cloud_still(sc, t / s["asset"], acct):
@@ -952,6 +953,8 @@ def cmd_visuals(target):
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
         ladder.setdefault(s["n"], {"tried": []})["fired"] = src
     (t / "ladder.json").write_text(json.dumps({str(k): v for k, v in sorted(ladder.items())}, indent=1), encoding="utf-8")
+    # every scene IN this video is credited, also those picked by an earlier run (2026-12-07: a rebuild lost them)
+    credits = [(meta.get(s["asset"]) or {}).get("credit") for s in rows if (meta.get(s["asset"]) or {}).get("credit")] + credits
     (t / "credits.txt").write_text("\n".join(dict.fromkeys(credits)) + ("\n" if credits else ""), encoding="utf-8")
     by_src = {}
     for s in rows:
