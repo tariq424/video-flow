@@ -1,6 +1,8 @@
 """topic_video.py - make a narrated video from a topic (the factory's "New video from a topic" page).
 
-    python topic_video.py plan  <topic.txt> <minutes> [--no-video] [--target DIR]
+    python topic_video.py plan  <topic.txt> <minutes> [--no-video] [--legal] [--target DIR]
+        --legal: the Legal-sourced mode (legal_mode.py) - research brief with licence tags, public-domain / CC archive
+        media gathered in the plan and used before the ladder, asset plan + 12-point QC + TASL credits after the visuals.
         research (DeepSeek web search) -> scenes sized to the length (+ reference sheets for anything that recurs)
         -> the factory script (flow_prompts.txt, Section 2 template), topic_plan.json, storyboard manifest, narration.
     python topic_video.py visuals [--target DIR]
@@ -32,6 +34,7 @@ sys.path.insert(0, str(HERE))
 import flow_automation as fa      # noqa: E402
 import flow_generate as fg        # noqa: E402
 import visual_ladder as vl        # noqa: E402
+import legal_mode as lm           # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
@@ -181,7 +184,7 @@ def explainer_rule(explainer, c):
             .replace("{choices}", " or ".join(f'"{k}"' for k in names)).replace("{hints}", hints))
 
 
-def plan(topic, minutes, target, explainer="off"):
+def plan(topic, minutes, target, explainer="off", legal=False):
     c = cfg(target)
     words = int(round(float(minutes) * c["words_per_minute"]))
     w_lo, w_hi = c["scene_words"]
@@ -192,6 +195,12 @@ def plan(topic, minutes, target, explainer="off"):
              .replace("{n_min}", str(max(3, int(n_scenes * 0.85)))).replace("{n_max}", str(int(n_scenes * 1.15) + 1))
              .replace("{w_lo}", str(w_lo)).replace("{w_hi}", str(w_hi)).replace("{words}", str(words)))
     ask_text = f"TOPIC (from the owner):\n{topic}\n\nRESEARCH NOTES:\n{notes}\n\nTarget length: {minutes} minutes."
+    claims = []
+    if legal:   # the owner's DeepSeek prompt set, PROMPTS 1-2: a brief with licence tags, then the script built on it
+        claims = lm.brief(topic, notes, ask, _json_of)
+        rules += lm.PLAN_RULE
+        if claims:
+            ask_text += "\n\nRESEARCH BRIEF (claim | source | visual | licence tag):\n" + lm.brief_text(claims)
     last = None
     for attempt in range(2):
         log(f"plan: writing {n_scenes} scenes (~{words} narration words) ..." + (" (retry)" if attempt else ""))
@@ -206,6 +215,8 @@ def plan(topic, minutes, target, explainer="off"):
             p["scenes"] = scenes
             log(f"plan: {len(scenes)} scenes, {len(p.get('references') or [])} reference sheet(s) in {time.time() - t0:.0f} s")
             p["notes"], p["minutes"], p["topic"] = notes, float(minutes), topic
+            if legal:
+                p["legal"], p["brief"] = True, claims
             return p
         except Exception as e:
             last = str(e)[:160]
@@ -435,7 +446,7 @@ def write_storyboard(text, target):
     return rows
 
 
-def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off"):
+def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", legal=False):
     topic = Path(topic_file).read_text(encoding="utf-8").strip()
     if not topic:
         raise SystemExit("empty topic")
@@ -443,7 +454,9 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off"):
     slots = max(0, daily - used) if allow_video else 0
     log(f"Veo clips today: {used} of {daily} used - this video may use up to {slots}")
     log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else f" (at most {cfg(target)['max_explainers']})"))
-    p = apply_people(polish(plan(topic, minutes, target, explainer)))
+    if legal:
+        log("Legal-sourced: research brief with licence tags; public-domain / CC archive media gathered before any picture")
+    p = apply_people(polish(plan(topic, minutes, target, explainer, legal)))
     text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
     p["veo_scenes"] = [i + 1 for i in video]
     p["explainer"] = explainer
@@ -461,6 +474,10 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off"):
         f"{len(video)} Veo candidate(s), {len(p.get('references') or [])} reference sheet(s) -> episode_{slug}.txt")
     for r in p.get("references") or []:
         log(f"  reference: {r['name']} ({r.get('kind', '?')})")
+    if p.get("legal"):   # the planner gathers the archive media now; the visuals step only takes them
+        lm.gather(t, p, rows)
+    elif (t / "legal_qc.md").is_file():   # an ordinary script: no legal QC from an earlier video rides along with its render
+        (t / "legal_qc.md").unlink()
     log("__PLAN_DONE__")
 
 
@@ -849,6 +866,8 @@ def cmd_visuals(target):
         if _have(meta, t, s):
             log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
             continue
+        if p.get("legal") and lm.take(t, n, s, meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
+            continue   # a licence-checked public-domain / CC archive clip or photo
         if _refs_of(p, i):
             log(f"[{n:02d}] recurring character/place -> Flow")
             flow_n.append(n)
@@ -942,6 +961,9 @@ def cmd_visuals(target):
     missing = [s["asset"] for s in rows if not _have(meta, t, s)]
     if missing:
         raise SystemExit(f"{len(missing)} scene(s) still have no picture: {missing}")
+    if p.get("legal"):
+        sc = p.get("scenes") or []
+        lm.report(t, p, [dict(s, shot=(sc[s["n"] - 1] if s["n"] - 1 < len(sc) else {}).get("shot")) for s in rows], meta)
     log("__VISUALS_DONE__")
 
 
@@ -953,14 +975,15 @@ def main():
         target = Path(a[i + 1])
         del a[i:i + 2]
     no_video = "--no-video" in a
-    a = [x for x in a if x != "--no-video"]
+    legal = "--legal" in a
+    a = [x for x in a if x not in ("--no-video", "--legal")]
     explainer = "off"
     if "--explainer" in a:   # off | auto | paper-popup | glass-and-light
         i = a.index("--explainer")
         explainer = a[i + 1]
         del a[i:i + 2]
     if a[:1] == ["plan"] and len(a) >= 3:
-        cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer)
+        cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer, legal=legal)
     elif a[:1] == ["visuals"]:
         cmd_visuals(target)
     else:
