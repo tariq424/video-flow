@@ -43,12 +43,14 @@ def test_take_uses_a_licensed_photo_before_the_ladder(tmp_path):
     img = tmp_path / "a.jpg"; Image.new("RGB", (1200, 800), "gray").save(img)
     (tmp_path / "topic_plan.json").write_text(json.dumps(P), encoding="utf-8")
     d = tmp_path / "legal" / "apollo-11-the-landing" / "build"; d.mkdir(parents=True)
-    (d / "open_sources.json").write_text(json.dumps({"S01": [{"kind": "photo", "local": str(img), "file": "u", "title": "t",
+    (d / "open_sources.json").write_text(json.dumps({"S01": [{"kind": "video", "file": "u2", "title": "Research ship Neil Armstrong", "person": "Neil Armstrong",
+                                                              "license": "pd", "license_name": "Public domain"},
+                                                             {"kind": "photo", "local": str(img), "file": "u", "title": "Eagle lunar module on the Moon",
                                                               "license": "pd", "license_name": "Public domain"}]}), encoding="utf-8")
     meta = {}
-    s = {"n": 1, "asset": "scene_01.jpg", "hash": "h", "mode": "still"}
+    s = {"n": 1, "asset": "scene_01.jpg", "hash": "h", "mode": "still", "narration": "Eagle sat on the Moon as Neil Armstrong stepped out"}
     x = lm.take(tmp_path, 1, s, meta, None, None, None)
-    assert x and (tmp_path / "scene_01.jpg").is_file() and meta["scene_01.jpg"]["open"]["license"] == "pd"
+    assert x and x["file"] == "u" and (tmp_path / "scene_01.jpg").is_file() and meta["scene_01.jpg"]["open"]["license"] == "pd"
     assert lm.take(tmp_path, 2, dict(s, n=2, asset="scene_02.jpg"), meta, None, None, None) is None
 
 
