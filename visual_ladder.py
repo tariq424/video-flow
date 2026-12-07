@@ -61,6 +61,7 @@ DESCRIBE = """Look at this picture and reply with ONLY JSON:
   Describe what you SEE; never repeat words you read in the picture",
  "overlay": true or false - is there text, a caption, a watermark, a logo or screen UI laid OVER the picture, or big
   readable lettering that dominates it? Small signs that belong in the scene (shop signs, street signs) do NOT count,
+  nor do the thin black crosshair marks printed on old space and survey photographs,
  "garbled": true or false - obviously melted or deformed objects, warped faces, extra limbs, impossible geometry?}"""
 
 JUDGE = """A documentary video needs a picture for this shot.
@@ -69,8 +70,9 @@ NARRATION over it: "{narration}"
 {era}A candidate picture shows: "{seen}"
 Could a viewer accept this picture as the shot? The same kind of subject and setting is enough; it need not match every
 detail. Reject it when:
-- it shows something clearly different, or a different MOMENT of the story than this narration describes (a landing is
-  not a moonwalk, a launch is not a splashdown, a view from orbit is not a docking);
+- it shows something clearly different, or a clearly different EVENT of the story than this narration describes (a
+  launch is not a splashdown, a view of the Moon's surface from orbit is not two spacecraft docking, a training photo is
+  not the mission). The same place or vehicle just before or after the moment is fine;
 - it is the wrong era: ships, aircraft, spacecraft, vehicles, equipment, clothing or technology that look newer than
   the time of the story;
 - it has the wrong mood.

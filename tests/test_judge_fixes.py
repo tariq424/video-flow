@@ -22,7 +22,7 @@ def test_story_era_only_for_past_stories():
 
 def test_judge_is_told_the_era_and_the_moment():
     q = vl.JUDGE.format(shot="s", narration="n", seen="x", era="The story happens in 1969.\n")
-    assert "1969" in q and "MOMENT" in q and "wrong era" in q
+    assert "1969" in q and "EVENT" in q and "wrong era" in q
     assert "happens in" not in vl.JUDGE.format(shot="s", narration="n", seen="x", era="")
 
 
@@ -94,3 +94,20 @@ def test_head_box_none_without_faces(tmp_path):
 def test_blender_template_keeps_heads():
     t = bm.BPY_TEMPLATE
     assert "def keep(" in t and "contains(end_for_log, rot1, lens1)" in t and 'sc.get("faces")' in t
+
+
+def test_content_box_finds_a_padded_picture(tmp_path):
+    from PIL import Image, ImageDraw
+    import random
+    random.seed(1)
+    c = Image.new("RGB", (1920, 1080), "white")
+    pic = Image.new("RGB", (1000, 700), "gray")
+    d = ImageDraw.Draw(pic)
+    for _ in range(400):
+        x, y = random.randint(0, 990), random.randint(0, 690)
+        d.rectangle((x, y, x + 8, y + 8), fill=random.choice(["black", "white"]))
+    c.paste(pic, (460, 190)); p = tmp_path / "pad.jpg"; c.save(p)
+    b = bm.content_box(p)
+    assert b and abs(b[0] - 460 / 1920) < 0.03 and abs(b[3] - 890 / 1080) < 0.03
+    full = tmp_path / "full.jpg"; pic.resize((1920, 1080)).save(full)
+    assert bm.content_box(full) is None

@@ -337,6 +337,37 @@ def head_box(image, min_frac=0.05):
         return None
 
 
+def content_box(image, max_share=0.92):
+    """A still padded onto a plain or blurred canvas (a diagram on white, a photo over its own blurred fill): the box of
+    the real picture inside it, as image fractions - or None when the picture fills the frame. The camera then keeps the
+    whole picture in shot instead of pushing into the padding's edge (2026-12-07: a splashdown photo's balloons and a
+    NASA diagram's title were cut by the close shot)."""
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return None
+        h0, w0 = img.shape[:2]
+        img = cv2.resize(img, (640, max(1, round(h0 * 640 / w0))))
+        h, w = img.shape[:2]
+        edge = np.abs(cv2.Laplacian(img, cv2.CV_32F))
+        rows, cols = edge.mean(axis=1), edge.mean(axis=0)
+        thr_r, thr_c = 0.15 * np.percentile(rows, 90), 0.15 * np.percentile(cols, 90)
+        ys, xs = np.where(rows > thr_r)[0], np.where(cols > thr_c)[0]
+        if not len(ys) or not len(xs):
+            return None
+        box = [xs[0] / w, ys[0] / h, (xs[-1] + 1) / w, (ys[-1] + 1) / h]
+        if (box[2] - box[0]) * (box[3] - box[1]) > max_share:
+            return None
+        if not ((box[0] > 0.02 and box[2] < 0.98) or (box[1] > 0.02 and box[3] < 0.98)):
+            return None   # padding sits on both sides of a padded still; a dark sky over a landscape is not padding
+        pad = 0.01
+        return [float(max(0.0, box[0] - pad)), float(max(0.0, box[1] - pad)), float(min(1.0, box[2] + pad)), float(min(1.0, box[3] + pad))]
+    except Exception:
+        return None
+
+
 def _probe_duration(path):
     """Seconds of a media file (0.0 when ffprobe can't read it)."""
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -498,9 +529,9 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
     # render every "shots" part via one Blender pass
     cfg_scenes = [p[1] for p in plan if p[0] == "shots"]
     heads = {}
-    for c in cfg_scenes:   # every shot keeps the still's heads in frame
+    for c in cfg_scenes:   # every shot keeps the still's heads (or a padded still's whole picture) in frame
         if c["image"] not in heads:
-            heads[c["image"]] = head_box(c["image"])
+            heads[c["image"]] = head_box(c["image"]) or content_box(c["image"])
         if heads[c["image"]]:
             c["faces"] = heads[c["image"]]
     if cfg_scenes:
