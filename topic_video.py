@@ -321,7 +321,7 @@ def polish(p):
         first = ss0[1]
     try:
         j = _json_of(ask(HOOK_CHECK.format(first=first.replace('"', "'"), title=title.replace('"', "'"), body=body),
-                         system="You judge and write cold-open hooks for videos. Reply with JSON only.", max_tokens=3000))
+                         system="You judge and write cold-open hooks for videos. Reply with JSON only.", max_tokens=12000))
         h = str(j.get("hook") or "").strip()
         if j.get("is_hook") is True:
             log(f"hook check: the opening is a hook ({str(j.get('why') or '')[:60]})")
@@ -337,7 +337,7 @@ def polish(p):
         try:
             j = _json_of(ask(FRESH_HOOK.format(hook=rep[0].replace('"', "'"), later=rep[1].replace('"', "'"),
                                                title=title.replace('"', "'"), body=body),
-                             system="You write cold-open hooks for video essays. Reply with JSON only.", max_tokens=3000))
+                             system="You write cold-open hooks for video essays. Reply with JSON only.", max_tokens=12000))
             h = str(j.get("hook") or "").strip()
             rest = _sentences(scenes[0]["narration"])[1:]
             if 6 <= _nw(h) <= 30 and not _hook_repeat([dict(scenes[0], narration=" ".join([h] + rest))] + scenes[1:]):
@@ -351,7 +351,7 @@ def polish(p):
         import difflib
         parts = "\n".join(f"{i + 1}. {s['narration']}" for i, s in enumerate(scenes))
         j = _json_of(ask(PROOF.format(parts=parts[:60000]), system="You are a meticulous proofreader. Reply with JSON only.",
-                         max_tokens=6000))
+                         max_tokens=16000))
         done = []
         for f in j.get("fixes") or []:
             try:

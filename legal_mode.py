@@ -73,7 +73,7 @@ def brief(topic, notes, ask, json_of):
         reply = ""
         try:
             reply = ask(BRIEF.format(topic=topic[:1500], notes=notes[:14000]), system="You are a careful researcher. "
-                        "Reply with ONE JSON object only - no table, no prose.", max_tokens=8000)
+                        "Reply with ONE JSON object only - no table, no prose.", max_tokens=16000)
             claims = [c for c in json_of(reply).get("claims") or [] if str(c.get("claim") or "").strip()]
             if claims: break
             why = "no claims"
