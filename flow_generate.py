@@ -145,10 +145,13 @@ def scene_plan(prompts):
         # NOT sanitized: the manual batch sends your prompt exactly as written
         # (the old word-swap sanitizer produced e.g. "rising from the weathered")
         mode = str(it.get("mode") or "blender").lower()
-        out.append({"n": i, "prompt": desc, "hash": _prompt_hash(desc),
-                    "narration": narr, "mode": mode,
-                    "asset": f"scene_{i:02d}.{'mp4' if mode == 'video' else 'jpg'}",
-                    "extras": _extras_for(i, desc, narr) if mode == "video" else []})
+        row = {"n": i, "prompt": desc, "hash": _prompt_hash(desc),
+               "narration": narr, "mode": mode,
+               "asset": f"scene_{i:02d}.{'mp4' if mode == 'video' else 'jpg'}",
+               "extras": _extras_for(i, desc, narr) if mode == "video" else []}
+        if mode == "explainer":   # [STYLE:<name>]: the asset is the explainer's poster still
+            row["style"] = it.get("style")
+        out.append(row)
     return out
 
 
@@ -167,6 +170,9 @@ def _manual_scenes(prompts, target, skip_existing=True):
     out = []
     for s in scene_plan(prompts):
         i = s["n"]
+        if s["mode"] == "explainer":   # rendered in code by explainer.py, never asked of Flow
+            fa.log(f"[{i:02d}] SKIP - [STYLE:{s.get('style')}] explainer scene (made by the factory)")
+            continue
         need_main = not (skip_existing and _is_fresh(meta, target, s["asset"], s["hash"]))
         extras = [e for e in s["extras"]
                   if not (skip_existing and _is_fresh(meta, target, e["asset"], e["hash"]))]
@@ -883,6 +889,12 @@ def parse_prompts_text(text):
             if tag.lower() in (visual or "").lower():
                 item["mode"] = mode
                 visual = re.sub(re.escape(tag), "", visual, flags=re.I).strip()
+        # [STYLE:<name>] - a 3D explainer rendered in code (explainer.py); the rest of the paragraph stays an
+        # ordinary photo prompt, used if the explainer cannot be made. Never sent to Flow.
+        m = re.search(r"\[STYLE:\s*([A-Za-z][\w\- ]*)\]", visual or "")
+        if m:
+            item["mode"], item["style"] = "explainer", m.group(1).strip().lower()
+            visual = (visual[:m.start()] + visual[m.end():]).strip()
         item["prompt"] = visual
         parts = pending + ([narration] if narration else [])
         if parts:

@@ -122,6 +122,41 @@ def safe(loc, rot, lens):
         x, y, z = x * 0.95, y * 0.95, z * 0.99
     return (0.0, 0.0, z)
 
+# faces (2026-12-07, Gemini judge on the Apollo render: zooms cut off the crew's heads): sc["faces"] is the union of
+# every head in the still as image fractions (x0, y0, x1, y1; y0 = top). Every keyframed framing must contain it.
+def _quad_has(pts, x, y):
+    sign = 0
+    for i in range(4):
+        ax, ay = pts[i]; bx, by = pts[(i + 1) % 4]
+        c = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+        if abs(c) < 1e-12: continue
+        if sign == 0: sign = 1 if c > 0 else -1
+        elif (c > 0) != (sign > 0): return False
+    return True
+
+def contains(loc, rot, lens):
+    if not FB: return True
+    pts = footprint(loc, rot, lens)
+    return pts is not None and all(_quad_has(pts, x, y) for x in (FB[0], FB[2]) for y in (FB[1], FB[3]))
+
+def keep(loc, rot, lens):
+    """move toward the heads and pull back until every head is in frame (and the frame stays on the image)"""
+    if contains(loc, rot, lens): return loc
+    cx, cy = (FB[0] + FB[2]) / 2, (FB[1] + FB[3]) / 2
+    x, y, z = loc
+    zmax = zdist(1.0, lens)
+    # slide toward the heads at this distance first, and pull back only if they still do not fit - pulling back first
+    # sent every keyframe of a shot to the same widest framing and the shot stood still (scenes 2 and 9, 2026-12-07)
+    for _ in range(40):
+        x += (cx - x) * 0.15; y += (cy - y) * 0.15
+        p = safe((x, y, z), rot, lens)
+        if contains(p, rot, lens): return p
+    for _ in range(200):
+        z = min(z * 1.02, zmax)
+        p = safe((cx, cy, z), rot, lens)
+        if contains(p, rot, lens): return p
+    return safe((cx, cy, zmax), rot, lens)
+
 def coverage(loc, rot, lens):
     """fraction of the image WIDTH the frame spans (for the log)"""
     pts = footprint(loc, rot, lens) or [(0, 0)]
@@ -160,6 +195,13 @@ for k, sc in enumerate(cfg["scenes"], 1):
     tex.image = img
     nt.links.new(tex.outputs["Color"], nt.nodes["Principled BSDF"].inputs["Base Color"])
     obj.data.materials.append(mat)
+
+    FB = None
+    if sc.get("faces"):
+        # image fractions -> plane coordinates (image top = +y); a head touching the picture's edge is held 1% inside it,
+        # or the frame could only contain it exactly on the edge and every keyframe collapsed to one framing
+        a = [max(0.01, sc["faces"][0]), max(0.01, sc["faces"][1]), min(0.99, sc["faces"][2]), min(0.99, sc["faces"][3])]
+        FB = ((a[0] - 0.5) * IMG_W, (0.5 - a[3]) * IMG_H, (a[2] - 0.5) * IMG_W, (0.5 - a[1]) * IMG_H)
 
     f0, f1 = 1, sc["frames"]
     shot = sc["shot"]
@@ -219,13 +261,26 @@ for k, sc in enumerate(cfg["scenes"], 1):
     lens1 = f_end_lens if f_end_lens is not None else lens0
     rot0 = tuple(cam.rotation_euler)
     rot1 = f_end_rot if f_end_rot is not None else rot0
-    cam.location = safe(tuple(cam.location), rot0, lens0)
+    cam.location = keep(safe(tuple(cam.location), rot0, lens0), rot0, lens0)
     if f_end_loc is not None:
-        f_end_loc = safe(f_end_loc, rot1, lens1)
+        f_end_loc = keep(safe(f_end_loc, rot1, lens1), rot1, lens1)
+    if FB and f_end_loc is not None and f_end_lens is None and             sum((a - b) ** 2 for a, b in zip(f_end_loc, tuple(cam.location))) ** 0.5 < 0.02 * cam.location[2]:
+        s0 = tuple(cam.location)
+        for f in (0.90, 0.94, 0.97):   # the heads left no room for the designed move: push in as far as they allow
+            e = keep(safe((s0[0], s0[1], s0[2] * f), rot1, lens1), rot1, lens1)   # slides to stay on the heads
+            if contains(e, rot1, lens1) and e[2] < s0[2] * 0.99: f_end_loc = e; break
+        else:
+            st = keep(safe((s0[0], s0[1], s0[2] * 1.08), rot0, lens0), rot0, lens0)   # or start a little wider
+            if contains(st, rot0, lens0) and abs(st[2] - s0[2]) > 0.01 * s0[2]: cam.location = st
     end_for_log = f_end_loc if f_end_loc is not None else tuple(cam.location)
     if f_end_loc is None and f_end_lens is not None:
         if not inside(end_for_log, rot1, lens1):     # lens change alone can't leave the image
             lens1 = f_end_lens = lens0
+        while lens1 > lens0 and not contains(end_for_log, rot1, lens1):   # zoom only as far as the heads allow
+            lens1 = f_end_lens = max(lens0, lens1 * 0.97)
+    if FB:
+        print("BLENDER_FACES %d heads kept: start=%s end=%s" % (k, contains(tuple(cam.location), rot0, lens0),
+                                                               contains(end_for_log, rot1, lens1)), flush=True)
     print("BLENDER_FRAMING %d %s start=%.0f%% end=%.0f%% of image width"
           % (k, shot, 100 * coverage(tuple(cam.location), rot0, lens0),
              100 * coverage(end_for_log, rot1, lens1)), flush=True)
@@ -260,6 +315,73 @@ for k, sc in enumerate(cfg["scenes"], 1):
 json.dump({"ok": True}, open(os.path.join(OUT, "blender_done.json"), "w"))
 print("BLENDER_ALL_DONE", flush=True)
 '''
+
+
+YUNET = os.environ.get("FLOW_YUNET") or "F:/code/video-studio-test/models/face_detection_yunet_2023mar.onnx"
+
+
+def head_box(image, min_frac=0.05):
+    """The union of every head in a still as image fractions (x0, y0, x1, y1; y0 = top), with room above the face for
+    hair / a helmet and below for the chin - or None (no face, no detector). Crowd faces under min_frac of the
+    picture height are ignored (a beach of spectators must not pin the camera to the full frame)."""
+    try:
+        import cv2
+        if not os.path.isfile(YUNET):
+            return None
+        img0 = cv2.imread(str(image))
+        if img0 is None:
+            return None
+        H0, W0 = img0.shape[:2]
+        boxes = []
+        # YuNet finds big faces best near 800 px wide and small ones near 1600: look at both sizes. A helmet visor or a
+        # face in shadow scores lower (Aldrin's visor: 0.64-0.8): a second, looser pass for big faces only.
+        for thr, least in ((0.8, min_frac), (0.6, max(min_frac, 0.06))):
+            for tw in (800, 1600):
+                img = cv2.resize(img0, (tw, max(1, round(H0 * tw / W0)))) if W0 > tw else img0
+                h, w = img.shape[:2]
+                det = cv2.FaceDetectorYN.create(YUNET, "", (w, h), thr, 0.3, 50)
+                _, found = det.detect(img)
+                boxes += [((f[0] - 0.3 * f[2]) / w, (f[1] - 0.6 * f[3]) / h, (f[0] + 1.3 * f[2]) / w, (f[1] + 1.3 * f[3]) / h)
+                          for f in (found if found is not None else []) if f[3] / h >= least]
+            if boxes:
+                break
+        if not boxes:
+            return None
+        return [float(max(0.0, min(b[0] for b in boxes))), float(max(0.0, min(b[1] for b in boxes))),
+                float(min(1.0, max(b[2] for b in boxes))), float(min(1.0, max(b[3] for b in boxes)))]
+    except Exception:
+        return None
+
+
+def content_box(image, max_share=0.92):
+    """A still padded onto a plain or blurred canvas (a diagram on white, a photo over its own blurred fill): the box of
+    the real picture inside it, as image fractions - or None when the picture fills the frame. The camera then keeps the
+    whole picture in shot instead of pushing into the padding's edge (2026-12-07: a splashdown photo's balloons and a
+    NASA diagram's title were cut by the close shot)."""
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return None
+        h0, w0 = img.shape[:2]
+        img = cv2.resize(img, (640, max(1, round(h0 * 640 / w0))))
+        h, w = img.shape[:2]
+        edge = np.abs(cv2.Laplacian(img, cv2.CV_32F))
+        rows, cols = edge.mean(axis=1), edge.mean(axis=0)
+        thr_r, thr_c = 0.15 * np.percentile(rows, 90), 0.15 * np.percentile(cols, 90)
+        ys, xs = np.where(rows > thr_r)[0], np.where(cols > thr_c)[0]
+        if not len(ys) or not len(xs):
+            return None
+        box = [xs[0] / w, ys[0] / h, (xs[-1] + 1) / w, (ys[-1] + 1) / h]
+        if (box[2] - box[0]) * (box[3] - box[1]) > max_share:
+            return None
+        if not ((box[0] > 0.02 and box[2] < 0.98) or (box[1] > 0.02 and box[3] < 0.98)):
+            return None   # padding sits on both sides of a padded still; a dark sky over a landscape is not padding
+        pad = 0.01
+        return [float(max(0.0, box[0] - pad)), float(max(0.0, box[1] - pad)), float(min(1.0, box[2] + pad)), float(min(1.0, box[3] + pad))]
+    except Exception:
+        return None
 
 
 def _probe_duration(path):
@@ -422,6 +544,12 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
 
     # render every "shots" part via one Blender pass
     cfg_scenes = [p[1] for p in plan if p[0] == "shots"]
+    heads = {}
+    for c in cfg_scenes:   # every shot keeps the still's heads (or a padded still's whole picture) in frame
+        if c["image"] not in heads:
+            heads[c["image"]] = head_box(c["image"]) or content_box(c["image"])
+        if heads[c["image"]]:
+            c["faces"] = heads[c["image"]]
     if cfg_scenes:
         cfg_path = os.path.join(out_dir, "blender_cfg.json")
         with open(cfg_path, "w", encoding="utf-8") as f:

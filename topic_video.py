@@ -1,6 +1,8 @@
 """topic_video.py - make a narrated video from a topic (the factory's "New video from a topic" page).
 
-    python topic_video.py plan  <topic.txt> <minutes> [--no-video] [--target DIR]
+    python topic_video.py plan  <topic.txt> <minutes> [--no-video] [--legal] [--target DIR]
+        --legal: the Legal-sourced mode (legal_mode.py) - research brief with licence tags, public-domain / CC archive
+        media gathered in the plan and used before the ladder, asset plan + 12-point QC + TASL credits after the visuals.
         research (DeepSeek web search) -> scenes sized to the length (+ reference sheets for anything that recurs)
         -> the factory script (flow_prompts.txt, Section 2 template), topic_plan.json, storyboard manifest, narration.
     python topic_video.py visuals [--target DIR]
@@ -32,10 +34,12 @@ sys.path.insert(0, str(HERE))
 import flow_automation as fa      # noqa: E402
 import flow_generate as fg        # noqa: E402
 import visual_ladder as vl        # noqa: E402
+import legal_mode as lm           # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
-            "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": ""}
+            "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
+            "max_explainers": 2}
 REF_PREFIX = "REF "
 
 
@@ -109,7 +113,7 @@ footage, a real photo, or an AI image. Plan ONE video and answer with ONE JSON o
                   "sheet": "a precise visual description used to draw ONE reference image of it"} ],
  "scenes": [ {"visual": "ONE shot, described for an image model", "narration": "the voice-over for this shot",
               "refs": ["Short Name"], "stock": "3-6 word stock-footage search", "photo": "real-photo search or empty",
-              "people": ["Full Name"], "motion": 0} ]
+              "people": ["Full Name"], "motion": 0, "explainer": ""} ]
 }
 
 Rules:
@@ -142,7 +146,15 @@ Rules:
 - Never make a copyrighted character or a film/TV still the picture (Darth Vader, a cartoon lion, a superhero): show
   a symbolic real-world scene instead (a recording booth, a real lion at dawn).
 - motion: 0-3, how much the moment needs real movement (3 = it only works as moving video). Most scenes are 0 or 1.
-- Facts must be correct. Use the research notes; do not invent statistics, dates or quotes."""
+- Facts must be correct. Use the research notes; do not invent statistics, dates or quotes.
+{explainer_rule}"""
+
+EXPLAINER_RULE = """- explainer: "" for almost every scene. For AT MOST {max_exp} scene(s) whose narration explains HOW something works
+  - a mechanism, a process in steps, how parts combine or flow (never a person, a place, a date or an event) - set it to
+  {choices} and that scene is shown as a short 3D explainer animation instead of a photo. {hints} Still write that
+  scene's "visual" as a normal photo prompt (it is the fallback). Use it only where an animation explains better
+  than a photo; none at all is fine."""
+EXPLAINER_OFF = '- explainer: always "".'
 
 
 def research(topic):
@@ -161,16 +173,34 @@ def research(topic):
     return notes
 
 
-def plan(topic, minutes, target):
+def explainer_rule(explainer, c):
+    """The plan rule for 3D explainer scenes: explainer = "off", "auto" (DeepSeek picks the style) or a style name."""
+    import explainer as ex
+    names = list(ex.STYLES) if explainer == "auto" else [ex.normalize(explainer)] if ex.normalize(explainer) else []
+    if explainer == "off" or not names or int(c.get("max_explainers") or 0) <= 0:
+        return EXPLAINER_OFF
+    hints = " ".join(f'"{k}" = {ex.STYLES[k]["use"]}.' for k in names)
+    return (EXPLAINER_RULE.replace("{max_exp}", str(int(c["max_explainers"])))
+            .replace("{choices}", " or ".join(f'"{k}"' for k in names)).replace("{hints}", hints))
+
+
+def plan(topic, minutes, target, explainer="off", legal=False):
     c = cfg(target)
     words = int(round(float(minutes) * c["words_per_minute"]))
     w_lo, w_hi = c["scene_words"]
     n_scenes = max(3, round(words / ((w_lo + w_hi) / 2)))
     notes = research(topic)
-    rules = (PLAN_RULES.replace("{max_refs}", str(c["max_references"])).replace("{n_scenes}", str(n_scenes))
+    rules = (PLAN_RULES.replace("{explainer_rule}", explainer_rule(explainer, c))
+             .replace("{max_refs}", str(c["max_references"])).replace("{n_scenes}", str(n_scenes))
              .replace("{n_min}", str(max(3, int(n_scenes * 0.85)))).replace("{n_max}", str(int(n_scenes * 1.15) + 1))
              .replace("{w_lo}", str(w_lo)).replace("{w_hi}", str(w_hi)).replace("{words}", str(words)))
     ask_text = f"TOPIC (from the owner):\n{topic}\n\nRESEARCH NOTES:\n{notes}\n\nTarget length: {minutes} minutes."
+    claims = []
+    if legal:   # the owner's DeepSeek prompt set, PROMPTS 1-2: a brief with licence tags, then the script built on it
+        claims = lm.brief(topic, notes, ask, _json_of)
+        rules += lm.PLAN_RULE
+        if claims:
+            ask_text += "\n\nRESEARCH BRIEF (claim | source | visual | licence tag):\n" + lm.brief_text(claims)
     last = None
     for attempt in range(2):
         log(f"plan: writing {n_scenes} scenes (~{words} narration words) ..." + (" (retry)" if attempt else ""))
@@ -185,6 +215,8 @@ def plan(topic, minutes, target):
             p["scenes"] = scenes
             log(f"plan: {len(scenes)} scenes, {len(p.get('references') or [])} reference sheet(s) in {time.time() - t0:.0f} s")
             p["notes"], p["minutes"], p["topic"] = notes, float(minutes), topic
+            if legal:
+                p["legal"], p["brief"] = True, claims
             return p
         except Exception as e:
             last = str(e)[:160]
@@ -289,7 +321,7 @@ def polish(p):
         first = ss0[1]
     try:
         j = _json_of(ask(HOOK_CHECK.format(first=first.replace('"', "'"), title=title.replace('"', "'"), body=body),
-                         system="You judge and write cold-open hooks for videos. Reply with JSON only.", max_tokens=3000))
+                         system="You judge and write cold-open hooks for videos. Reply with JSON only.", max_tokens=12000))
         h = str(j.get("hook") or "").strip()
         if j.get("is_hook") is True:
             log(f"hook check: the opening is a hook ({str(j.get('why') or '')[:60]})")
@@ -305,7 +337,7 @@ def polish(p):
         try:
             j = _json_of(ask(FRESH_HOOK.format(hook=rep[0].replace('"', "'"), later=rep[1].replace('"', "'"),
                                                title=title.replace('"', "'"), body=body),
-                             system="You write cold-open hooks for video essays. Reply with JSON only.", max_tokens=3000))
+                             system="You write cold-open hooks for video essays. Reply with JSON only.", max_tokens=12000))
             h = str(j.get("hook") or "").strip()
             rest = _sentences(scenes[0]["narration"])[1:]
             if 6 <= _nw(h) <= 30 and not _hook_repeat([dict(scenes[0], narration=" ".join([h] + rest))] + scenes[1:]):
@@ -319,7 +351,7 @@ def polish(p):
         import difflib
         parts = "\n".join(f"{i + 1}. {s['narration']}" for i, s in enumerate(scenes))
         j = _json_of(ask(PROOF.format(parts=parts[:60000]), system="You are a meticulous proofreader. Reply with JSON only.",
-                         max_tokens=6000))
+                         max_tokens=16000))
         done = []
         for f in j.get("fixes") or []:
             try:
@@ -367,9 +399,24 @@ def apply_people(p):
     return p
 
 
-def script_from_plan(p, veo_slots):
-    """The factory script (Section 2 template). The top `veo_slots` scenes by motion (>= 2) get [VIDEO]."""
-    ranked = sorted(range(len(p["scenes"])), key=lambda i: -int(p["scenes"][i].get("motion") or 0))
+def _explainer_of(s, allowed, used):
+    """The scene's explainer style when the plan asked for one, the owner's option allows it and the cap is not hit."""
+    import explainer as ex
+    k = ex.normalize(s.get("explainer"))
+    return k if k and k in allowed and len(used) < allowed[k] else None
+
+
+def script_from_plan(p, veo_slots, explainer="off", max_explainers=2):
+    """The factory script (Section 2 template). The top `veo_slots` scenes by motion (>= 2) get [VIDEO]; scenes the
+    plan marked as explainers (within the owner's option and the cap) get [STYLE:<name>]."""
+    import explainer as ex
+    names = [] if explainer == "off" else list(ex.STYLES) if explainer == "auto" else [ex.normalize(explainer)] if ex.normalize(explainer) else []
+    allowed, styled = {k: max_explainers for k in names}, {}
+    for i, s in enumerate(p["scenes"]):
+        k = _explainer_of(s, allowed, styled)
+        if k:
+            styled[i] = k
+    ranked = sorted((i for i in range(len(p["scenes"])) if i not in styled), key=lambda i: -int(p["scenes"][i].get("motion") or 0))
     video = {i for i in ranked[:veo_slots] if int(p["scenes"][i].get("motion") or 0) >= 2}
     paras = []
     for i, s in enumerate(p["scenes"]):
@@ -381,7 +428,7 @@ def script_from_plan(p, veo_slots):
             visual += " 16:9."   # an artist's rendition stays a drawing
         elif "16:9" not in visual:
             visual += " Cinematic, photorealistic, 16:9."
-        tag = "[VIDEO] " if i in video else ""
+        tag = "[VIDEO] " if i in video else f"[STYLE:{styled[i]}] " if i in styled else ""
         paras.append(f"{tag}{visual}\nNARRATION: {' '.join(str(s['narration']).split())}")
     return "\n\n".join(paras) + "\n", sorted(video)
 
@@ -390,7 +437,7 @@ def write_storyboard(text, target):
     """The files the factory's import writes too: the manifest the build reads and the TTS lines."""
     items = fg.parse_prompts_text(text)
     rows = fg.scene_plan(items)
-    scenes = [{"n": s["n"], "prompt_hash": s["hash"], "narration": s["narration"], "mode": s["mode"],
+    scenes = [{"n": s["n"], "prompt_hash": s["hash"], "narration": s["narration"], "mode": s["mode"], "style": s.get("style"),
                "extras": [{"asset": e["asset"], "prompt_hash": e["hash"]} for e in s.get("extras") or []]} for s in rows]
     t = Path(target)
     (t / "storyboard_manifest.json").write_text(json.dumps({"scene_count": len(scenes), "scenes": scenes, "ts": now()}),
@@ -399,16 +446,23 @@ def write_storyboard(text, target):
     return rows
 
 
-def cmd_plan(topic_file, minutes, target, allow_video=True):
+def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", legal=False):
     topic = Path(topic_file).read_text(encoding="utf-8").strip()
     if not topic:
         raise SystemExit("empty topic")
     used, daily = veo_today(target)
     slots = max(0, daily - used) if allow_video else 0
     log(f"Veo clips today: {used} of {daily} used - this video may use up to {slots}")
-    p = apply_people(polish(plan(topic, minutes, target)))
-    text, video = script_from_plan(p, slots)
+    log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else f" (at most {cfg(target)['max_explainers']})"))
+    if legal:
+        log("Legal-sourced: research brief with licence tags; public-domain / CC archive media gathered before any picture")
+    p = apply_people(polish(plan(topic, minutes, target, explainer, legal)))
+    text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
     p["veo_scenes"] = [i + 1 for i in video]
+    p["explainer"] = explainer
+    p["explainer_scenes"] = [i + 1 for i, para in enumerate(text.strip().split("\n\n")) if para.startswith("[STYLE:")]
+    if p["explainer_scenes"]:
+        log(f"3D explainer scene(s): {', '.join(map(str, p['explainer_scenes']))}")
     t = Path(target)
     slug = _slug(p.get("title") or topic)
     (t / f"episode_{slug}.txt").write_text(text, encoding="utf-8")
@@ -420,6 +474,10 @@ def cmd_plan(topic_file, minutes, target, allow_video=True):
         f"{len(video)} Veo candidate(s), {len(p.get('references') or [])} reference sheet(s) -> episode_{slug}.txt")
     for r in p.get("references") or []:
         log(f"  reference: {r['name']} ({r.get('kind', '?')})")
+    if p.get("legal"):   # the planner gathers the archive media now; the visuals step only takes them
+        lm.gather(t, p, rows)
+    elif (t / "legal_qc.md").is_file():   # an ordinary script: no legal QC from an earlier video rides along with its render
+        (t / "legal_qc.md").unlink()
     log("__PLAN_DONE__")
 
 
@@ -430,6 +488,17 @@ def _set_video_tag(target, n, on):
     if 0 < n <= len(paras):
         para = re.sub(r"\[VIDEO\]\s*", "", paras[n - 1], count=1)
         paras[n - 1] = ("[VIDEO] " + para) if on else para
+    text = "\n\n".join(paras) + "\n"
+    (t / "flow_prompts.txt").write_text(text, encoding="utf-8")
+    return text
+
+
+def _drop_style_tag(target, n):
+    """Scene n loses its [STYLE:...] tag (its explainer could not be made): it becomes an ordinary photo scene."""
+    t = Path(target)
+    paras = re.split(r"\n\s*\n", (t / "flow_prompts.txt").read_text(encoding="utf-8").strip())
+    if 0 < n <= len(paras):
+        paras[n - 1] = re.sub(r"\[STYLE:[^\]]*\]\s*", "", paras[n - 1], count=1)
     text = "\n\n".join(paras) + "\n"
     (t / "flow_prompts.txt").write_text(text, encoding="utf-8")
     return text
@@ -773,6 +842,17 @@ def cmd_visuals(target):
     used, daily = veo_today(t)
     log(f"visuals: {len(rows)} scenes; Veo today {used} of {daily}")
     ladder = {}   # per beat: what each rung tried and which one fired (the review page shows it above the scrubber)
+    # the judge holds pictures to the story's own era; no source is used twice (pictures kept from an earlier run count)
+    vl.ERA = vl.story_era(" ".join([str(p.get("topic") or ""), str(p.get("title") or ""), str(p.get("brief") or "")]
+                                   + [str(r["narration"]) for r in rows]))
+    vl.USED = set()
+    for s in rows:
+        if _have(meta, t, s):
+            rec = meta.get(s["asset"]) or {}
+            for c in (rec, rec.get("open") or {}):
+                vl.claim(c)
+    if vl.ERA:
+        log(f"visuals: pictures must look like {vl.ERA}")
     for s in rows:
         n, i = s["n"], s["n"] - 1
         vl.TRACE = []                 # a fresh list per beat; visual_ladder.log appends to the current one
@@ -780,14 +860,45 @@ def cmd_visuals(target):
         sc = dict(p["scenes"][i]) if i < len(p["scenes"]) else {}
         sc.update(narration=s["narration"], visual=s["prompt"])
         real = dict(sc, visual=sc["shot"]) if sc.get("shot") else sc   # stock and real photos: the shot as written
+        if s["mode"] == "explainer":   # [STYLE:<name>]: a 3D explainer made in code - no picture search, no Flow
+            import explainer as ex
+            if ex.have(t, meta, s):
+                log(f"[{n:02d}] already has its {s.get('style')} explainer")
+                continue
+            try:
+                ex.prepare(t, s, p.get("title", ""), meta, log=log)   # the beat's "fired" source shows as "explainer"
+                fg._save_meta(t, meta)
+                continue
+            except Exception as e:
+                log(f"[{n:02d}] explainer failed ({str(e)[:140]}) - the scene gets a photo instead")
+                text = _drop_style_tag(t, n)
+                text, rows_now = _rows(t)
+                s = next(r for r in rows_now if r["n"] == n)
         if _have(meta, t, s):
             log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
             continue
+        if p.get("legal") and lm.take(t, n, dict(s, shot=real.get("visual")), meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
+            continue   # a licence-checked public-domain / CC archive clip or photo
         if _refs_of(p, i):
             log(f"[{n:02d}] recurring character/place -> Flow")
             flow_n.append(n)
             continue
         log(f"[{n:02d}] {s['narration'][:70]}...")
+        photo_tried = False
+        if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
+            photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
+            cand = t / f"scene_{n:02d}_archive_photo.jpg"
+            c = vl.real_photo(real, cand, ask)
+            if c and cand.is_file():
+                if s["mode"] == "video":
+                    text = _set_video_tag(t, n, False)
+                    text, rows_now = _rows(t)
+                    s = next(r for r in rows_now if r["n"] == n)
+                os.replace(cand, t / s["asset"])
+                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
+                credits.append(c["credit"])
+                continue
+            if cand.is_file(): cand.unlink()
         c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
         if c:
             if s["mode"] != "video":
@@ -796,6 +907,7 @@ def cmd_visuals(target):
             sv = next(r for r in rows_now if r["n"] == n)
             data = (t / f"scene_{n:02d}.mp4").read_bytes()
             fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "stock")
+            meta[sv["asset"]]["credit"] = c["credit"]   # kept with the scene: a later rebuild still credits it
             credits.append(c["credit"])
             continue
         if s["mode"] == "video" and used < daily:
@@ -806,9 +918,9 @@ def cmd_visuals(target):
             text = _set_video_tag(t, n, False)
             text, rows_now = _rows(t)
             s = next(r for r in rows_now if r["n"] == n)
-        c = vl.real_photo(real, t / s["asset"], ask)
+        c = None if photo_tried else vl.real_photo(real, t / s["asset"], ask)
         if c:
-            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now()}
+            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
             credits.append(c["credit"])
             continue
         if vl.cloud_still(sc, t / s["asset"], acct):
@@ -870,6 +982,8 @@ def cmd_visuals(target):
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
         ladder.setdefault(s["n"], {"tried": []})["fired"] = src
     (t / "ladder.json").write_text(json.dumps({str(k): v for k, v in sorted(ladder.items())}, indent=1), encoding="utf-8")
+    # every scene IN this video is credited, also those picked by an earlier run (2026-12-07: a rebuild lost them)
+    credits = [(meta.get(s["asset"]) or {}).get("credit") for s in rows if (meta.get(s["asset"]) or {}).get("credit")] + credits
     (t / "credits.txt").write_text("\n".join(dict.fromkeys(credits)) + ("\n" if credits else ""), encoding="utf-8")
     by_src = {}
     for s in rows:
@@ -879,6 +993,9 @@ def cmd_visuals(target):
     missing = [s["asset"] for s in rows if not _have(meta, t, s)]
     if missing:
         raise SystemExit(f"{len(missing)} scene(s) still have no picture: {missing}")
+    if p.get("legal"):
+        sc = p.get("scenes") or []
+        lm.report(t, p, [dict(s, shot=(sc[s["n"] - 1] if s["n"] - 1 < len(sc) else {}).get("shot")) for s in rows], meta)
     log("__VISUALS_DONE__")
 
 
@@ -890,9 +1007,15 @@ def main():
         target = Path(a[i + 1])
         del a[i:i + 2]
     no_video = "--no-video" in a
-    a = [x for x in a if x != "--no-video"]
+    legal = "--legal" in a
+    a = [x for x in a if x not in ("--no-video", "--legal")]
+    explainer = "off"
+    if "--explainer" in a:   # off | auto | paper-popup | glass-and-light
+        i = a.index("--explainer")
+        explainer = a[i + 1]
+        del a[i:i + 2]
     if a[:1] == ["plan"] and len(a) >= 3:
-        cmd_plan(a[1], a[2], target, allow_video=not no_video)
+        cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer, legal=legal)
     elif a[:1] == ["visuals"]:
         cmd_visuals(target)
     else:
