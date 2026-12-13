@@ -814,6 +814,9 @@ def cmd_visuals(target):
         if vl.cloud_still(sc, t / s["asset"], acct):
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "cloudflare", "ts": now()}
             continue
+        if vl.bing_still(sc, t / s["asset"]):   # Bing Image Creator (owner, 2026-12-12)
+            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "bing", "ts": now()}
+            continue
         log(f"[{n:02d}] no rung passed -> Flow")
         flow_n.append(n)
     fg._save_meta(t, meta)
