@@ -383,6 +383,129 @@ _PHOTO_WORDS = re.compile(r"(?i)\b(a |an )?(real )?(archival |faded |vintage )?(
                           r",?\s*16:9,?\s*photorealistic\.?|photorealistic,?|sepia tone,?")
 
 
+# owner, 2026-12-13 ("the media is as good as the input prompt ... think what the other side may misinterpret and cast a
+# wider net"; Video Studio's conveyor planner does the same, our own code): the planner knows the story, the stock
+# libraries and picture makers do not. Each shot gets a long, context-rich description (its own subject first), three
+# stock searches (specific first, then broader) and an avoid list (added to the Flow prompt as "Not: ..." and held
+# against every picture by the judge).
+SPLIT = """You plan the pictures of a documentary video, "{title}". One scene is cut into SHOTS, one picture each, so the
+picture changes with what the narration is about at that moment.
+THE WHOLE SCENE'S NARRATION (context): "{scene}"
+THE SCENE'S FIRST PICTURE IDEA (mood and place only): "{visual}"
+PEOPLE NAMED IN THE SCENE: {people}
+The shots' narration, in order:
+{lines}
+For EACH shot, in the same order:
+- "visual": the picture for this shot as ONE photorealistic 16:9 shot, 60-100 words of flowing description, because the
+  picture maker knows nothing of this story and you do: the subject and its exact look (for a real person: man or
+  woman, age at that moment, hair, build, clothes of the era), what it is doing, the place and era it belongs to, time
+  of day, light, camera angle and lens, mood. Spell out anything a maker could misread (a construction crane, not the
+  bird; a 1970s newsroom with typewriters, not a modern office). FIRST it must show what THIS shot's narration says -
+  its concrete subject (a line about a pianist's fame -> that pianist at the piano on a concert stage, not a mood
+  picture). Only then keep the scene flowing: the same era and light where the lines share them. No text, captions,
+  letters or logos in the picture.
+  Violence against real people (a shooting, a murder, an attack, abuse) is NEVER shown happening: no weapon aimed at
+  people, no victims, no bodies or blood, and the attacker is not shown in the act. Show the place as it stands (the
+  building's exterior, the empty street), a memorial with candles or flowers, or a sober archive mood instead; the
+  narration carries the facts. The searches follow the same rule.
+- "queries": three free stock footage searches, most specific first, then two broader phrasings or synonyms that still
+  show the same thing (a stock library matches words): ["concert pianist grand piano stage spotlight", "pianist playing
+  piano concert hall", "classical piano performance"]; 3-8 words each; things, places, actions - never a person's name.
+- "avoid": what a search or a picture maker could wrongly show for this shot, a few words ("modern cars, smartphones,
+  a cartoon"), or "".
+- "photo": a real person's full name, or an event and year, to find an archive photo; "" if none.
+- "people": the real people this shot shows (full names as in the narration), or [].
+Reply with ONLY JSON: {{"shots": [{{"visual": "...", "queries": ["...", "...", "..."], "avoid": "...", "photo": "...",
+"people": []}}]}} - exactly {k} items."""
+
+
+def _norm_words(t):
+    return " ".join(str(t).split())
+
+
+def _chunks(narration, lo, hi):
+    """The narration cut into shots of about lo-hi words, word for word: at sentence ends, and a long sentence also at a
+    comma / semicolon / dash. A tail shorter than `lo` joins the shot before it."""
+    parts = []
+    for sent in re.split(r"(?<=[.!?])\s+", _norm_words(narration)):
+        if len(sent.split()) <= hi:
+            parts.append(sent)
+            continue
+        cur = ""
+        for piece in re.split(r"(?<=[,;:])\s+|\s+(?=-\s)", sent):
+            if cur and len((cur + " " + piece).split()) > hi:
+                parts.append(cur)
+                cur = piece
+            else:
+                cur = (cur + " " + piece).strip()
+        if cur:
+            parts.append(cur)
+    shots = []
+    for x in parts:
+        if shots and (len(shots[-1].split()) < lo or len(x.split()) < lo) and len((shots[-1] + " " + x).split()) <= hi + 8:
+            shots[-1] += " " + x
+        else:
+            shots.append(x)
+    if len(shots) > 1 and len(shots[-1].split()) < lo:
+        shots[-2] += " " + shots.pop()
+    return shots
+
+
+def _clean_queries(v, fallback=""):
+    qs = [" ".join(str(x).split())[:80] for x in (v if isinstance(v, list) else [v]) if str(x or "").strip()][:3]
+    return qs or ([fallback] if fallback else [])
+
+
+def split_shots(p, wpm=150, lo=10, hi=28):
+    """owner, 2026-12-12 ("sometimes all you do is zoom and pan on an image ... sometimes there is no match to narration"):
+    one picture per SENTENCE-SIZED shot, not per scene. A scene longer than `hi` words is cut (in code, word for word) into
+    shots of about lo-hi words. Every shot - a short scene is one shot - then gets its picture from DeepSeek (SPLIT: a long
+    description, three searches, an avoid list, named people). Scenes with reference sheets or an explainer stay whole."""
+    out = []
+    for sc in p.get("scenes") or []:
+        words = len(str(sc.get("narration", "")).split())
+        if sc.get("explainer") or sc.get("refs"):
+            out.append(sc)
+            continue
+        parts = _chunks(sc.get("narration", ""), lo, hi) if words > hi else []
+        if len(parts) < 2:
+            parts = [_norm_words(sc.get("narration", ""))]
+        assert _norm_words(" ".join(parts)) == _norm_words(sc["narration"])
+        pics = None
+        for _ in range(2):
+            try:
+                reply = ask(SPLIT.format(title=str(p.get("title") or "").replace('"', "'"),
+                                         scene=_norm_words(sc.get("narration", "")).replace('"', "'")[:1500],
+                                         visual=str(sc.get("shot") or sc.get("visual") or "").replace('"', "'")[:400],
+                                         people=", ".join(sc.get("people") or []) or "none", k=len(parts),
+                                         lines="\n".join(f"{i + 1}. {x}" for i, x in enumerate(parts))),
+                            max_tokens=8000 + 1500 * len(parts))   # its thinking comes out of the same budget
+                got = _json_of(reply).get("shots") or []
+                if len(got) == len(parts):
+                    pics = got
+                    break
+            except Exception as e:
+                log(f"  split: {str(e)[:80]}")
+        if not pics:   # no pictures from DeepSeek: the scene as it was (one picture)
+            log(f"  split: kept as one scene ({words} words): {sc['narration'][:60]}...")
+            out.append(sc)
+            continue
+        for k, (x, pic) in enumerate(zip(parts, pics)):
+            vis = " ".join(str(pic.get("visual") or "").split())
+            qs = _clean_queries(pic.get("queries"), str(sc.get("stock") or ""))
+            out.append({"visual": vis[:900] if len(vis.split()) >= 6 else str(sc.get("visual")), "narration": x, "refs": [],
+                        "stock": qs[0] if qs else "", "queries": qs,
+                        "avoid": " ".join(str(pic.get("avoid") or "").split())[:100],
+                        "photo": str(pic.get("photo") or ""),
+                        "people": [str(n) for n in (pic.get("people") or []) if str(n).strip()],
+                        "motion": int(sc.get("motion") or 0) if k == 0 else min(1, int(sc.get("motion") or 0)),
+                        "explainer": ""})
+        if len(parts) > 1:
+            log(f"  split: {words} words -> {len(parts)} shots ({', '.join(str(len(x.split())) for x in parts)} words)")
+    p["scenes"] = out
+    return p
+
+
 def apply_people(p):
     """owner, 2026-11-23: a scene showing a REAL, named person keeps its own shot description for judging real photos and
     footage ("shot"); its picture prompt becomes an artist's rendition (courtroom-sketch style) of that person's look,
@@ -428,6 +551,8 @@ def script_from_plan(p, veo_slots, explainer="off", max_explainers=2):
             visual += " 16:9."   # an artist's rendition stays a drawing
         elif "16:9" not in visual:
             visual += " Cinematic, photorealistic, 16:9."
+        if s.get("avoid"):   # what a maker could wrongly show (owner, 2026-12-13)
+            visual += f" Not: {s['avoid'].strip(' .')}."
         tag = "[VIDEO] " if i in video else f"[STYLE:{styled[i]}] " if i in styled else ""
         paras.append(f"{tag}{visual}\nNARRATION: {' '.join(str(s['narration']).split())}")
     return "\n\n".join(paras) + "\n", sorted(video)
@@ -456,7 +581,7 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
     log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else f" (at most {cfg(target)['max_explainers']})"))
     if legal:
         log("Legal-sourced: research brief with licence tags; public-domain / CC archive media gathered before any picture")
-    p = apply_people(polish(plan(topic, minutes, target, explainer, legal)))
+    p = apply_people(split_shots(polish(plan(topic, minutes, target, explainer, legal)), cfg(target)["words_per_minute"]))
     text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
     p["veo_scenes"] = [i + 1 for i in video]
     p["explainer"] = explainer
@@ -841,6 +966,7 @@ def cmd_visuals(target):
     tmp.mkdir(exist_ok=True)
     used, daily = veo_today(t)
     log(f"visuals: {len(rows)} scenes; Veo today {used} of {daily}")
+    pending = []  # scenes no real picture fitted: Koda, then the AI rungs
     ladder = {}   # per beat: what each rung tried and which one fired (the review page shows it above the scrubber)
     # the judge holds pictures to the story's own era; no source is used twice (pictures kept from an earlier run count)
     vl.ERA = vl.story_era(" ".join([str(p.get("topic") or ""), str(p.get("title") or ""), str(p.get("brief") or "")]
@@ -884,6 +1010,18 @@ def cmd_visuals(target):
             flow_n.append(n)
             continue
         log(f"[{n:02d}] {s['narration'][:70]}...")
+        if real.get("people") and not p.get("legal"):   # a real, named person: a free photo of THEM first (owner, 2026-12-12)
+            cand = t / f"scene_{n:02d}_person.jpg"
+            c = vl.person_photo(real, cand)
+            if c and cand.is_file():
+                if s["mode"] == "video":
+                    text = _set_video_tag(t, n, False)
+                    text, rows_now = _rows(t)
+                    s = next(r for r in rows_now if r["n"] == n)
+                os.replace(cand, t / s["asset"])
+                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "person photo", "ts": now(), "credit": c["credit"]}
+                credits.append(c["credit"])
+                continue
         photo_tried = False
         if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
             photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
@@ -923,6 +1061,50 @@ def cmd_visuals(target):
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
             credits.append(c["credit"])
             continue
+        pending.append((n, sc, real))   # no real picture yet: Koda next, then the AI rungs
+    fg._save_meta(t, meta)
+
+    # owner, 2026-12-12: Koda (the Gemini desktop agent, via the claude-exchange repo) is asked for the scenes no free
+    # search could fill - mostly footage of the named people, a few others - and the factory waits for its answers once
+    if pending and not p.get("legal") and int(cfg(t).get("koda_wait_min", 8)) > 0:
+        import koda_exchange as kx
+        people_n = [x for x in pending if x[2].get("people")]
+        others = [x for x in pending if not x[2].get("people")][:int(cfg(t).get("koda_other_max", 4))]
+        needs = [{"n": n, "query": (r.get("photo") if r.get("people") else r.get("stock")) or r.get("stock") or r["visual"][:80],
+                  "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in people_n + others]
+        vid = time.strftime("%Y%m%d_%H%M%S")
+        batch = kx.send(vid, needs, t / "topic_tmp" / "koda")
+        if batch:
+            (t / "koda_batch.json").write_text(json.dumps(batch, indent=1), encoding="utf-8")
+            got = kx.collect(batch, wait_s=int(cfg(t).get("koda_wait_min", 8)) * 60)
+            left = []
+            for n, sc, real in pending:
+                if n not in got:
+                    left.append((n, sc, real))
+                    continue
+                path, res = got[n]
+                fr = tmp / "koda_check.jpg"
+                person = (real.get("people") or [""])[0]
+                ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
+                log(f"[{n:02d}] Koda's clip: {why}")
+                if not ok:
+                    left.append((n, sc, real))
+                    continue
+                text = _set_video_tag(t, n, True)
+                text, rows_now = _rows(t)
+                sv = next(r for r in rows_now if r["n"] == n)
+                fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]},
+                               Path(path).read_bytes(), "stock")
+                meta[sv["asset"]]["credit"] = kx.credit(res)
+                meta[sv["asset"]]["via"] = "koda"
+                credits.append(kx.credit(res))
+            pending = left
+            fg._save_meta(t, meta)
+
+    for n, sc, real in pending:   # the AI rungs: Cloudflare, Bing Image Creator, then Flow
+        text, rows_now = _rows(t)
+        s = next(r for r in rows_now if r["n"] == n)
+        vl.TRACE = ladder[n]["tried"]
         if vl.cloud_still(sc, t / s["asset"], acct):
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "cloudflare", "ts": now()}
             continue

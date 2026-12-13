@@ -75,7 +75,20 @@ detail. Reject it when:
   not the mission). The same place or vehicle just before or after the moment is fine;
 - it is the wrong era: ships, aircraft, spacecraft, vehicles, equipment, clothing or technology that look newer than
   the time of the story;
-- it has the wrong mood.
+- it shows violence being done to people (a weapon aimed at or firing on people, victims falling, bodies, blood) -
+  a documentary never shows a real attack happening;
+- it has the wrong mood;{avoid}
+Reply with ONLY JSON: {{"fits": "yes" or "no", "why": "max 12 words"}}"""
+
+# owner, 2026-12-12 ("very few matching renditions"): a photo taken from a file or article NAMED after the person the line
+# is about IS that person - the vision model cannot know faces, so it is never asked who it is, only whether the picture
+# can stand for them (a portrait at any age is fine; a grave, a building, a signature or a document is not).
+JUDGE_PERSON = """A documentary video needs a picture of {person} while the narration says: "{narration}"
+The candidate comes from a public-domain / Creative Commons file named after {person}, so it shows {person}.
+The vision model describes it as: "{seen}"
+Is it a usable picture of {person} for this line? A portrait or photo of them at any age, at work or in public, is
+fine. Reject it only when the main subject is NOT a person (a grave, a building, a plaque, a signature, an object, a
+document) or the person is tiny / unrecognisable in a crowd.
 Reply with ONLY JSON: {{"fits": "yes" or "no", "why": "max 12 words"}}"""
 
 # 2026-12-07, the Gemini judge on the Apollo render: a 2009 orbital photo stood in for the 1969 docking and a modern
@@ -117,7 +130,7 @@ def _yes(v):
     return str(v).strip().lower() in ("true", "yes", "1")
 
 
-def check(image_path, narration, shot="", era=None):
+def check(image_path, narration, shot="", era=None, person="", avoid=""):
     """-> (ok, reason). Fails closed: a picture that cannot be described or judged is not used."""
     era = ERA if era is None else era
     try:
@@ -150,9 +163,15 @@ def check(image_path, narration, shot="", era=None):
     v, err = None, ""
     for _ in range(2):   # DeepSeek now and then returns an empty answer: ask once more
         try:
-            reply = ask(JUDGE.format(shot=re.sub(r"\(Same .*?\)", "", shot or narration)[:500].replace('"', "'"),
-                                     narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"),
-                                     era=f"The story happens in {era}.\n" if era else ""), max_tokens=2000)
+            if person:
+                prompt = JUDGE_PERSON.format(person=person, narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"))
+            else:
+                avoid_line = (f"\n- it shows any of what this shot must NOT show: {avoid}" if avoid else "")
+                prompt = JUDGE.format(shot=re.sub(r"\(Same .*?\)|\bNot: [^.]*\.", "", shot or narration)[:900].replace('"', "'"),
+                                      avoid=avoid_line.replace('"', "'"),
+                                      narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"),
+                                      era=f"The story happens in {era}.\n" if era else "")
+            reply = ask(prompt, max_tokens=2000)
             v = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])
             break
         except Exception as e:
@@ -226,11 +245,25 @@ def _rank(cands, narration, ask):
         return cands
 
 
+def wide_search(queries, want=8):
+    """owner, 2026-12-13 ("cast a wider net"): the most specific search first, the broader phrasings only while fewer than
+    `want` candidates came back - the Pexels hourly limit stays far away. Duplicates dropped; specific ones first."""
+    out, seen = [], set()
+    for q in queries:
+        for c in _pexels(q) + _pixabay(q):
+            if c["url"] not in seen:
+                seen.add(c["url"])
+                out.append(c)
+        if len(out) >= want:
+            break
+    return out
+
+
 def stock_video(scene, out_mp4, ask, tmp):
-    q = scene.get("stock") or ""
-    if not q or not (_key("pexels_api_key") or _key("pixabay_api_key")):
+    qs = [q for q in (scene.get("queries") or [scene.get("stock") or ""]) if q]
+    if not qs or not (_key("pexels_api_key") or _key("pixabay_api_key")):
         return None
-    cands = [c for c in _rank(_pexels(q) + _pixabay(q), scene["narration"], ask) if not taken(c)][:3]
+    cands = [c for c in _rank(wide_search(qs), scene["narration"], ask) if not taken(c)][:5]
     for c in cands:
         try:
             data = requests.get(c["url"], headers=UA, timeout=180).content
@@ -240,7 +273,7 @@ def stock_video(scene, out_mp4, ask, tmp):
             fr = Path(tmp) / "stock_check.jpg"
             if not _frame(out_mp4, min(2.0, c["dur"] / 2), fr):
                 continue
-            ok, why = check(fr, scene["narration"], scene.get("visual", ""))
+            ok, why = check(fr, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
             log(f"    stock {c['src']}: {why}")
             if ok:
                 claim(c)
@@ -303,6 +336,99 @@ def _to_jpg(data, out):
     im.resize((1920, 1080), Image.LANCZOS).save(out, "JPEG", quality=92)
 
 
+def _to_jpg_fit(data, out):
+    """A picture that is close to 16:9 is cropped to it; an upright or square one (a portrait) is shown WHOLE over its own
+    blurred fill, so no head is cut off (the Blender camera keeps a padded still's whole picture in frame)."""
+    from PIL import Image, ImageFilter
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    w, h = im.size
+    if w / h >= 1.45:
+        return _to_jpg(data, out)
+    bg = im.resize((1920, int(1920 * h / w)), Image.LANCZOS)
+    top = (bg.size[1] - 1080) // 2
+    bg = bg.crop((0, top, 1920, top + 1080)).filter(ImageFilter.GaussianBlur(40))
+    bg = Image.eval(bg, lambda v: int(v * 0.55))
+    fg = im.resize((int(1080 * w / h), 1080), Image.LANCZOS)
+    bg.paste(fg, ((1920 - fg.size[0]) // 2, 0))
+    bg.save(out, "JPEG", quality=92)
+
+
+def _commons_files(titles):
+    """Commons file titles -> [{url, page, credit, lic}] for the free ones (CC / public domain)."""
+    if not titles:
+        return []
+    try:
+        r = requests.get("https://commons.wikimedia.org/w/api.php", headers=UA, timeout=30, params={
+            "action": "query", "format": "json", "titles": "|".join(titles[:20]), "prop": "imageinfo",
+            "iiprop": "url|size|extmetadata", "iiurlwidth": 1600})
+        out = []
+        order = {t.replace("_", " ").lower(): i for i, t in enumerate(titles)}
+        pages = sorted((r.json().get("query", {}).get("pages", {}) or {}).values(),
+                       key=lambda pg: order.get(pg.get("title", "").lower(), 99))   # the lead image stays first
+        for pg in pages:
+            ii = (pg.get("imageinfo") or [{}])[0]
+            md = ii.get("extmetadata") or {}
+            lic = md.get("LicenseShortName", {}).get("value") or ""
+            if not ii.get("url") or not re.search(r"(?i)\bcc\b|cc0|cc-by|public domain|pd", lic) or (ii.get("width") or 0) < 300:
+                continue
+            artist = re.sub(r"<[^>]+>", "", md.get("Artist", {}).get("value") or "unknown")[:60].strip()
+            out.append({"src": "commons", "url": ii.get("thumburl") or ii["url"], "page": ii.get("descriptionurl"),
+                        "desc": pg.get("title", ""), "credit": f"Photo: {pg.get('title', '').replace('File:', '')} by {artist}, "
+                                                             f"{lic} ({ii.get('descriptionurl')})"})
+        return out
+    except Exception:
+        return []
+
+
+def _person_candidates(name):
+    """Free photos OF a named person: their Wikipedia article's free lead image first, then Commons files named after
+    them (a search hit on the words alone is often someone else). -> [candidate]"""
+    titles = []
+    try:
+        r = requests.get("https://en.wikipedia.org/w/api.php", headers=UA, timeout=30, params={
+            "action": "query", "format": "json", "titles": name, "redirects": 1, "prop": "pageimages",
+            "piprop": "name", "pilicense": "free"})
+        for pg in (r.json().get("query", {}).get("pages", {}) or {}).values():
+            if pg.get("pageimage"):
+                titles.append("File:" + pg["pageimage"])
+    except Exception:
+        pass
+    try:
+        r = requests.get("https://commons.wikimedia.org/w/api.php", headers=UA, timeout=30, params={
+            "action": "query", "format": "json", "list": "search", "srsearch": f"filetype:bitmap {name}",
+            "srnamespace": 6, "srlimit": 25})
+        for x in r.json().get("query", {}).get("search", []):
+            t = x.get("title", "")
+            flat = re.sub(r"[\s_\-.,()]+", " ", t.lower())
+            if re.search(r"\b" + re.escape(" ".join(name.lower().split())) + r"\b", flat) and t not in titles:   # the full name, in order
+                titles.append(t)
+    except Exception:
+        pass
+    skip = re.compile(r"(?i)grave|tomb|signature|autograph|plaque|house|street|stamp|coin|statue|bust|logo|poster|cover")
+    return [c for c in _commons_files([t for t in titles if not skip.search(t)]) if c]
+
+
+def person_photo(scene, out_jpg):
+    """owner, 2026-12-12: a line about a REAL, named person shows a real photo of THAT person when a free one exists
+    (before stock footage or any AI picture). -> candidate or None"""
+    for name in [str(x).strip() for x in scene.get("people") or [] if str(x).strip()]:
+        for c in [c for c in _person_candidates(name) if not taken(c)][:5]:
+            try:
+                r = requests.get(c["url"], headers=UA, timeout=60)
+                if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
+                    continue
+                _to_jpg_fit(r.content, out_jpg)
+                ok, why = check(out_jpg, scene["narration"], person=name)
+                log(f"    person photo ({name}): {why}")
+                if ok:
+                    claim(c)
+                    return c
+            except Exception as e:
+                log(f"    person photo ({name}): {str(e)[:80]}")
+    Path(out_jpg).unlink(missing_ok=True)
+    return None
+
+
 def real_photo(scene, out_jpg, ask):
     q = scene.get("photo") or ""
     if not q:
@@ -310,14 +436,14 @@ def real_photo(scene, out_jpg, ask):
     cands = _openverse(q) or []
     if len(cands) < 3:
         cands += _commons(q)
-    for c in [c for c in _rank(cands, scene["narration"], ask) if not taken(c)][:3]:
+    for c in [c for c in _rank(cands, scene["narration"], ask) if not taken(c)][:5]:
         try:
             r = requests.get(c["url"], headers=UA, timeout=60)
             if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
                 log(f"    photo {c['src']}: download refused (HTTP {r.status_code}, {r.headers.get('content-type', '?')[:30]})")
                 continue
-            _to_jpg(r.content, out_jpg)
-            ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""))
+            _to_jpg_fit(r.content, out_jpg)
+            ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
             log(f"    photo {c['src']}: {why}")
             if ok:
                 claim(c)
@@ -340,6 +466,33 @@ LOOK_ASK = ('Look at the main person in this picture. Describe only lasting phys
             'setting or what they are doing. Reply with ONLY JSON: {"person": "yes" or "no", "look": "<under 20 words: '
             'gender, skin tone, build, face shape, hair texture, facial hair>"}')
 _LOOKS = {}
+ART = re.compile(r"(?i)collection|painting|canvas|museum|gallery|goya|oil on|fresco|engraving of|sculpture|artwork|\bart\b")
+_SEX = {}
+
+
+def person_sex(name):
+    """'man' / 'woman' / '' - what DeepSeek knows of a public figure; the vision model's guess from a photo never
+    overrules it (the look's gender word is corrected to it)."""
+    if name not in _SEX:
+        try:
+            from deepseek_client import ask
+            a = ask(f'Is the public figure "{name}" a man or a woman? Answer with ONE word: man, woman or unknown.',
+                    max_tokens=2000).strip().lower()
+            _SEX[name] = "woman" if "woman" in a else "man" if re.search(r"\bman\b", a) else ""
+        except Exception:
+            _SEX[name] = ""
+    return _SEX[name]
+
+
+def _fix_sex(look, name):
+    sex = person_sex(name)
+    if not sex:
+        return look
+    word = "male" if sex == "man" else "female"
+    look2 = re.sub(r"(?i)\b(fe)?male\b|\b(wo)?man\b", word, look, count=1) if look else ""
+    if not re.search(r"(?i)\b(fe)?male\b|\b(wo)?man\b", look2):
+        look2 = f"{word}, {look2}".strip(" ,")
+    return look2
 
 
 def _person_photos(name, n=10):
@@ -368,7 +521,11 @@ def person_look(name):
         return _LOOKS[name]
     look = ""
     import interlock
-    for url in _person_photos(name)[:5]:
+    # 2026-12-13: Michael Steinhardt came out "female" - the only Commons file named after him was a Goya painting of a
+    # woman from his art collection. The Wikipedia lead photo / full-name matches go first, and art is never his look.
+    urls = [c["url"] for c in _person_candidates(name) if not ART.search(c.get("desc") or "")]
+    urls += [u for u in _person_photos(name) if u not in urls and not ART.search(requests.utils.unquote(u))]
+    for url in urls[:5]:
         try:
             r = requests.get(url, headers=UA, timeout=60)
             if r.status_code != 200:
@@ -396,7 +553,7 @@ def sketch_visual(people, scene):
     looks = []
     for name in people:
         lk = re.sub(r"(?i)^(the )?(main )?person (appears to be|is)\s*", "", person_look(name)).strip(" .")
-        looks.append(lk or "a person")
+        looks.append(_fix_sex(lk, name) or "a person")
     who = " and ".join(looks)
     return f"{SKETCH} The person drawn: {who} (age and clothing as fits the scene's time). Scene: {scene}"
 
@@ -413,7 +570,7 @@ def cloudflare_still(prompt, out_jpg, account_id):
     tok = keyring.get_password("ExplainerStudio", "cloudflare_api_token")
     if not (account_id and tok):
         raise RuntimeError("Cloudflare account id (topic_config.json) or API token (Credential Manager) missing")
-    body = re.sub(r"\(Same .*?\)", "", prompt).strip()
+    body = re.sub(r"\(Same .*?\)|\bNot: [^.]*\.", "", prompt).strip()   # FLUX draws what a "Not:" names
     head = ("Wide 16:9 landscape image. " if "courtroom-sketch" in body   # an artist's rendition stays a drawing
             else "Photorealistic, cinematic wide 16:9 landscape image. ")
     p = head + body + " No text, letters, logos or watermarks."
@@ -434,7 +591,7 @@ def cloud_still(scene, out_jpg, account_id, tries=2):
         except Exception as e:
             log(f"    cloudflare: {str(e)[:100]}")
             return False
-        ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""))
+        ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
         log(f"    cloudflare (try {k + 1}): {why}")
         if ok:
             return True
@@ -465,7 +622,7 @@ def bing_still(scene, out_jpg):
         log(f"    bing creator: {type(e).__name__}: {str(e)[:100]}")
         return False
     _to_jpg(data, out_jpg)
-    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""))
+    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
     log(f"    bing creator: {why}")
     if not ok:
         Path(out_jpg).unlink(missing_ok=True)
