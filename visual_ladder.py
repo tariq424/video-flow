@@ -395,3 +395,33 @@ def cloud_still(scene, out_jpg, account_id, tries=2):
             return True
     Path(out_jpg).unlink(missing_ok=True)
     return False
+
+
+# ------------------------------------------------------------------ rung 3b: Bing Image Creator
+# owner, 2026-12-12: "add bing as a rung" (as Video Studio has it; our own code, bing_creator.py). A free AI still made
+# on bing.com/images/create in the factory's own signed-in Chrome profile, after Cloudflare and before Flow. One try per
+# scene; a sign-in / bot-check / content-policy stop turns the rung off for the rest of the run.
+BING_OFF = None   # why Bing is off for this run (set on the first Blocker)
+
+
+def bing_still(scene, out_jpg):
+    global BING_OFF
+    if BING_OFF:
+        return False
+    import bing_creator
+    try:
+        data = bing_creator.generate(scene["visual"])
+    except bing_creator.Blocker as e:
+        log(f"    bing creator: {e}")
+        if "content policy" not in str(e):   # a refused prompt only skips this scene
+            BING_OFF = str(e)
+        return False
+    except Exception as e:
+        log(f"    bing creator: {type(e).__name__}: {str(e)[:100]}")
+        return False
+    _to_jpg(data, out_jpg)
+    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""))
+    log(f"    bing creator: {why}")
+    if not ok:
+        Path(out_jpg).unlink(missing_ok=True)
+    return ok
