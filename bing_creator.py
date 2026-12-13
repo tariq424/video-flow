@@ -190,10 +190,27 @@ def generate(prompt, timeout_s=300):
         _close(pw, ctx, page)
 
 
+def _kill_profile_chrome():
+    import subprocess
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { $_.CommandLine -like '*profiles\\bing_creator*' } "
+                    "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                   capture_output=True, timeout=60)
+
+
 def _close(pw, ctx, page):
-    """Leave the page first (Bing's create page can hold the window open), then close - never waiting forever."""
+    """Leave the page first (Bing's create page can hold the window open), then close - never waiting forever.
+    2026-12-13: the close runs on THIS thread (sync Playwright stopped from another thread leaves its event loop behind,
+    and every later Playwright start - the next Bing still, the Flow batch - fails "Sync API inside the asyncio loop").
+    A watchdog thread only ends this profile's Chrome when the close hangs, which lets ctx.close() return."""
     import threading
-    def run():
+    done = threading.Event()
+    def watchdog():
+        if not done.wait(45):
+            _kill_profile_chrome()
+            log("    bing creator: the browser did not close - ended it")
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
         try:
             page.goto("about:blank", timeout=10000)
         except Exception:
@@ -202,20 +219,12 @@ def _close(pw, ctx, page):
             ctx.close()
         except Exception:
             pass
+    finally:
+        done.set()
         try:
             pw.stop()
         except Exception:
             pass
-    th = threading.Thread(target=run, daemon=True)
-    th.start()
-    th.join(45)
-    if th.is_alive():   # still stuck: end this profile's Chrome so the next run can open it
-        import subprocess
-        subprocess.run(["powershell", "-NoProfile", "-Command",
-                        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { $_.CommandLine -like '*profiles\\bing_creator*' } "
-                        "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
-                       capture_output=True, timeout=60)
-        log("    bing creator: the browser did not close - ended it")
 
 
 def login():
