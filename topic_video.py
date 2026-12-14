@@ -27,6 +27,8 @@ import shutil
 import os
 import re
 import sys
+import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -43,7 +45,7 @@ import reference_looks as rl      # noqa: E402
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
             "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
-            "max_explainers": 2}
+            "max_explainers": None}   # owner 2026-12-14: no cap on 3D scenes (None = every scene that fits; 0 = off)
 REF_PREFIX = "REF "
 
 
@@ -153,7 +155,7 @@ Rules:
 - Facts must be correct. Use the research notes; do not invent statistics, dates or quotes.
 {explainer_rule}"""
 
-EXPLAINER_RULE = """- explainer: "" for almost every scene. For AT MOST {max_exp} scene(s) whose narration explains HOW something works
+EXPLAINER_RULE = """- explainer: "" for most scenes. For {max_exp} whose narration explains HOW something works
   - a mechanism, a process in steps, how parts combine or flow (never a person, a place, a date or an event) - set it to
   {choices} and that scene is shown as a short 3D explainer animation instead of a photo. {hints} Still write that
   scene's "visual" as a normal photo prompt (it is the fallback). Use it only where an animation explains better
@@ -177,14 +179,21 @@ def research(topic):
     return notes
 
 
+def _exp_cap(c):
+    """The 3D explainer cap: None = no cap (owner 2026-12-14: "remove the at most 2 3D scene cap"), else a number (0 = off)."""
+    v = c.get("max_explainers")
+    return None if v is None or str(v).strip().lower() in ("", "none", "all") else max(0, int(v))
+
+
 def explainer_rule(explainer, c):
     """The plan rule for 3D explainer scenes: explainer = "off", "auto" (DeepSeek picks the style) or a style name."""
     import explainer as ex
     names = list(ex.STYLES) if explainer == "auto" else [ex.normalize(explainer)] if ex.normalize(explainer) else []
-    if explainer == "off" or not names or int(c.get("max_explainers") or 0) <= 0:
+    cap = _exp_cap(c)
+    if explainer == "off" or not names or cap == 0:
         return EXPLAINER_OFF
     hints = " ".join(f'"{k}" = {ex.STYLES[k]["use"]}.' for k in names)
-    return (EXPLAINER_RULE.replace("{max_exp}", str(int(c["max_explainers"])))
+    return (EXPLAINER_RULE.replace("{max_exp}", "every scene" if cap is None else f"AT MOST {cap} scene(s)")
             .replace("{choices}", " or ".join(f'"{k}"' for k in names)).replace("{hints}", hints))
 
 
@@ -626,12 +635,12 @@ def _explainer_of(s, allowed, used):
     return k if k and k in allowed and len(used) < allowed[k] else None
 
 
-def script_from_plan(p, veo_slots, explainer="off", max_explainers=2):
+def script_from_plan(p, veo_slots, explainer="off", max_explainers=None):
     """The factory script (Section 2 template). The top `veo_slots` scenes by motion (>= 2) get [VIDEO]; scenes the
     plan marked as explainers (within the owner's option and the cap) get [STYLE:<name>]."""
     import explainer as ex
     names = [] if explainer == "off" else list(ex.STYLES) if explainer == "auto" else [ex.normalize(explainer)] if ex.normalize(explainer) else []
-    allowed, styled = {k: max_explainers for k in names}, {}
+    allowed, styled = {k: (10 ** 6 if max_explainers is None else max_explainers) for k in names}, {}
     for i, s in enumerate(p["scenes"]):
         k = _explainer_of(s, allowed, styled)
         if k:
@@ -675,7 +684,7 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
     used, daily = veo_today(target)
     slots = max(0, daily - used) if allow_video else 0
     log(f"Veo clips today: {used} of {daily} used - this video may use up to {slots}")
-    log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else f" (at most {cfg(target)['max_explainers']})"))
+    log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else (" (no cap)" if _exp_cap(cfg(target)) is None else f" (at most {_exp_cap(cfg(target))})")))
     if legal:
         log("Legal-sourced: research brief with licence tags; public-domain / CC archive media gathered before any picture")
     footage = ""
@@ -689,7 +698,7 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
     p = apply_people(split_shots(p, cfg(target)["words_per_minute"]))
     if clips:
         p["own_clips"] = str(Path(clips).resolve())
-    text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
+    text, video = script_from_plan(p, slots, explainer, _exp_cap(cfg(target)))
     p["veo_scenes"] = [i + 1 for i in video]
     p["explainer"] = explainer
     p["explainer_scenes"] = [i + 1 for i, para in enumerate(text.strip().split("\n\n")) if para.startswith("[STYLE:")]
@@ -1080,6 +1089,107 @@ def _stage(t, p, s, sc, meta):
     return fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, out.read_bytes(), "stage")
 
 
+def _stylized(t, s, sc, real, meta):
+    """The court-artist / stylized fallback (visual_ladder.stylized_still) for shot s. -> True when it passed."""
+    if not cfg(t).get("stylized_on", True):
+        return False
+    scene = dict(sc, people=real.get("people"), avoid=real.get("avoid", ""))
+    log(f"[{s['n']:02d}] stylized picture (sketch / woodcut / illustration) ...")
+    if vl.stylized_still(scene, t / s["asset"], cfg(t).get("cloudflare_account_id")):
+        meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "stylized", "ts": now()}
+        vl.TRACE.append("stylized: sketch / woodcut / illustration")
+        return True
+    return False
+
+
+def _early_tts(t):
+    """Owner 2026-12-14 ("do not pend if something holds you"): the voice-over needs no picture and no GPU, so it is
+    voiced now, beside the picture search. tts.py records the lines it voiced, and the build's own TTS step then keeps
+    this mp3 instead of voicing it again. -> the thread, or None when there is nothing to voice."""
+    script, mp3 = t / "narration_script.txt", t / "narration.mp3"
+    if not script.is_file():
+        return None
+    if mp3.is_file() and Path(str(mp3) + ".meta.json").is_file() and mp3.stat().st_mtime >= script.stat().st_mtime:
+        return None   # already voiced for this script; the build keeps it too
+
+    def run():
+        t0 = time.time()
+        try:
+            r = subprocess.run([sys.executable, str(Path(__file__).with_name("tts.py")), str(script), str(mp3)],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+            if r.returncode == 0:
+                log(f"narration: voiced beside the pictures in {time.time() - t0:.0f} s")
+            else:
+                log("narration: the early voice-over failed (" + " ".join((r.stdout + r.stderr).split()[-20:])[:200]
+                    + ") - the build voices it")
+        except Exception as e:
+            log(f"narration: the early voice-over failed ({str(e)[:120]}) - the build voices it")
+
+    th = threading.Thread(target=run, name="early-tts")   # not a daemon: the run waits for it before it ends
+    th.start()
+    log("narration: voicing it now, beside the picture search (no GPU needed)")
+    return th
+
+
+def _ahead(t, p, empty, used, daily, acct, busy):
+    """Owner 2026-12-14: never stand in a queue when other work can go on. `empty` = (n, sc, real) of the shots whose
+    search found NO candidate at all - they will surely need Koda or the AI rungs, so those start now, while the
+    pictures of the other shots are checked (or while the GPU is someone else's):
+      - named people: Koda is asked at once (its answers take minutes);
+      - the rest: a Cloudflare still is made ahead (and a Bing still too while the GPU is busy - there is time).
+    Pictures made ahead are still checked like any other, in their turn. -> {"thread", "dir", "trail", "koda"}."""
+    out = {"thread": None, "dir": t / "topic_tmp" / "premade", "trail": {}, "koda": None}
+    if not empty:
+        return out
+    c = cfg(t)
+    koda_on = not p.get("legal") and int(c.get("koda_wait_min", 8)) > 0
+    people = [x for x in empty if x[2].get("people") and not (x[1].get("mode") == "video" and used < daily)]
+    if koda_on and people:
+        import koda_exchange as kx
+        needs = [{"n": n, "query": real.get("photo") or real.get("stock") or real["visual"][:80],
+                  "shot": real.get("visual", ""), "person": real["people"][0]} for n, _, real in people]
+        b = kx.send(time.strftime("%Y%m%d_%H%M%S"), needs, t / "topic_tmp" / "koda")
+        if b:
+            out["koda"] = b
+            log(f"Koda: asked now for {len(b['requests'])} named-people shot(s) no search could fill")
+    items = [(n, sc) for n, sc, real in empty if not real.get("people") and not (sc.get("mode") == "video" and used < daily)]
+    if not items or p.get("legal"):
+        return out
+    d = out["dir"]
+    d.mkdir(parents=True, exist_ok=True)
+
+    def one(it):
+        n, sc = it
+        buf = out["trail"].setdefault(n, [])
+        vl._TL.buf = buf
+        try:
+            return vl.cloud_make(sc, d / f"scene_{n:02d}_cf.jpg", acct)
+        except Exception as e:
+            vl.log(f"    cloudflare (made ahead): {str(e)[:100]}")
+            return False
+        finally:
+            vl._TL.buf = None
+
+    def run():
+        if acct and not vl.CF_EXHAUSTED:
+            vl._parallel(one, items, workers=4, budget=600)
+        if busy and not vl.BING_OFF:
+            for n, sc in items:
+                vl._TL.buf = out["trail"].setdefault(n, [])
+                try:
+                    vl.bing_make(sc, d / f"scene_{n:02d}_bing.jpg")
+                finally:
+                    vl._TL.buf = None
+        made = sum(1 for _ in d.glob("scene_*.jpg"))
+        log(f"AI stills made ahead: {made} for {len(items)} shot(s) with no search result")
+
+    log(f"AI stills: making them ahead for {len(items)} shot(s) no search could fill"
+        + (" (Cloudflare and Bing - the GPU is busy)" if busy else " (Cloudflare)"))
+    out["thread"] = threading.Thread(target=run, name="ai-ahead", daemon=True)
+    out["thread"].start()
+    return out
+
+
 def cmd_visuals(target):
     t = Path(target)
     p = json.loads((t / "topic_plan.json").read_text(encoding="utf-8"))
@@ -1091,6 +1201,7 @@ def cmd_visuals(target):
     tmp.mkdir(exist_ok=True)
     used, daily = veo_today(t)
     log(f"visuals: {len(rows)} scenes; Veo today {used} of {daily}")
+    _early_tts(t)   # owner 2026-12-14: the voice-over needs no GPU and no picture - it runs beside everything below
     pending = []  # scenes no real picture fitted: Koda, then the AI rungs
     ladder = {}   # per beat: what each rung tried and which one fired (the review page shows it above the scrubber)
     # the judge holds pictures to the story's own era; no source is used twice (pictures kept from an earlier run count)
@@ -1125,14 +1236,25 @@ def cmd_visuals(target):
     # owner, 2026-12-13: "collect all the assets which did not require GPU first". Every shot that will search is
     # searched, ranked and downloaded now (stock previews, CC photos, named people's photos) - in parallel, no GPU -
     # and only then are they all looked at, in one GPU session with the vision model kept loaded.
+    empty = []
     if not p.get("legal"):
-        todo = [shot_of(s)[1] for s in rows if s["mode"] != "explainer" and not _have(meta, t, s)
-                and s["n"] not in own and not _refs_of(p, s["n"] - 1)]
+        todo_rows = [s for s in rows if s["mode"] != "explainer" and not _have(meta, t, s)
+                     and s["n"] not in own and not _refs_of(p, s["n"] - 1)]
+        todo = [shot_of(s)[1] for s in todo_rows]
         if todo:
             t0 = time.time()
             log(f"pictures: fetching candidates for {len(todo)} shot(s) first (searches + downloads, no GPU) ...")
             found = vl._parallel(lambda r: vl.prefetch(r, tmp / "pre"), todo, workers=3, budget=1800)
             log(f"pictures: {sum(x or 0 for x in found)} candidate(s) ready in {time.time() - t0:.0f} s - now checking them")
+            empty = [(s["n"], dict(shot_of(s)[0], mode=s["mode"]), shot_of(s)[1]) for s, f in zip(todo_rows, found) if f == 0]
+    # owner 2026-12-14 ("do not pend if something holds you; decide the quickest path"): if the GPU is someone
+    # else's, everything that needs no GPU goes first - the voice-over (above), Koda, the AI stills made ahead - and
+    # only the picture checks wait for it. The STAGE rung draws on the CPU instead (stage_scene).
+    import interlock
+    busy = None if p.get("legal") else interlock.gpu_busy()
+    if busy:
+        log(f"GPU busy: {interlock.describe(busy)} - the work that needs no GPU goes on; the picture checks run when it is free")
+    ahead = _ahead(t, p, empty, used, daily, acct, bool(busy))
     new_gpu = lambda: vl.vision_session("picture checks") if not p.get("legal") else contextlib.nullcontext()
     gpu = new_gpu()
     gpu.__enter__()
@@ -1250,9 +1372,25 @@ def cmd_visuals(target):
             return
         srow = {r["n"]: r for r in _rows(t)[1]}
         left = list(items)
+        th = ahead["thread"]
+        if th and th.is_alive():
+            log("AI stills: waiting for the ones made ahead ...")
+            th.join(900)
 
-        def cf_make(it):
+        def premade(n, kind):
+            """A still made ahead for shot n (once) -> True when it was put in place."""
+            f = ahead["dir"] / f"scene_{n:02d}_{kind}.jpg"
+            if not f.is_file():
+                return False
+            ladder[n]["tried"].extend(ahead["trail"].pop(n, []))
+            ladder[n]["tried"].append(f"{'cloudflare' if kind == 'cf' else 'bing creator'}: made ahead, while other work ran")
+            os.replace(f, t / srow[n]["asset"])
+            return True
+
+        def cf_make(it, k=1):
             n = it[0]
+            if k == 0 and premade(n, "cf"):
+                return True
             vl._TL.buf = ladder[n]["tried"]
             try:
                 return vl.cloud_make(it[1], t / srow[n]["asset"], acct)
@@ -1280,19 +1418,27 @@ def cmd_visuals(target):
             if not left or vl.CF_EXHAUSTED:
                 break
             log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
-            left = check_all(vl._parallel(cf_make, left, workers=4, budget=300), f"cloudflare (try {k + 1})", "cloudflare")
+            left = check_all(vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=300),
+                             f"cloudflare (try {k + 1})", "cloudflare")
         if left and not vl.BING_OFF:   # Bing Image Creator (owner, 2026-12-12): one browser, one picture at a time
             log(f"AI stills: Bing Image Creator for {len(left)} scene(s) ...")
             made = []
             for n, sc, _ in left:
                 vl.TRACE = ladder[n]["tried"]
-                made.append(vl.bing_make(sc, t / srow[n]["asset"]))
+                made.append(premade(n, "bing") or vl.bing_make(sc, t / srow[n]["asset"]))
             left = check_all(made, "bing creator", "bing")
         for n, sc, real in left:
             s = srow[n]
             vl.TRACE = ladder[n]["tried"]
+            # owner 2026-12-14: other mediums before giving up - the STAGE 3D scene (every scene, no cap; not for people) and a
+            # stylized picture (woodcut / courtroom sketch / editorial illustration); a historical scene tries the woodcut first
+            sty_first = vl.historical(dict(sc, **{k: real.get(k) for k in ("visual",) if real.get(k)}))
+            if sty_first and _stylized(t, s, sc, real, meta):
+                continue
             if not real.get("people") and _stage(t, p, s, sc, meta):   # a 3D scene made in code (STAGE kit; owner, 2026-12-13)
                 vl.TRACE.append("stage: 3D scene made in code")
+                continue
+            if not sty_first and _stylized(t, s, sc, real, meta):
                 continue
             log(f"[{n:02d}] no rung passed -> Flow")
             flow_n.append(n)
@@ -1306,14 +1452,21 @@ def cmd_visuals(target):
         people_n = [x for x in pending if x[2].get("people")]
         others = [x for x in pending if not x[2].get("people")][:int(cfg(t).get("koda_other_max", 2))]
         asked = people_n + others
+        early = ahead["koda"] or {"requests": {}, "at": time.time()}   # asked already, right after the search
         needs = [{"n": n, "query": (r.get("photo") if r.get("people") else r.get("stock")) or r.get("stock") or r["visual"][:80],
-                  "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in asked]
+                  "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in asked
+                 if str(n) not in early["requests"]]
         vid = time.strftime("%Y%m%d_%H%M%S")
         t_sent = time.time()
-        batch = kx.send(vid, needs, t / "topic_tmp" / "koda")
+        late = kx.send(vid, needs[:max(0, kx.MAX_PER_VIDEO - len(early["requests"]))], t / "topic_tmp" / "koda") if needs else None
+        pend_n = {n for n, _, _ in pending}
+        reqs = {k: v for k, v in dict(early["requests"], **((late or {}).get("requests") or {})).items() if int(k) in pend_n}
+        batch = {"video": (late or early).get("video", vid), "requests": reqs} if reqs else None
+        if early["requests"] and not late:
+            t_sent = early.get("at", t_sent)   # only the early batch: its own clock
         if batch:
             (t / "koda_batch.json").write_text(json.dumps(batch, indent=1), encoding="utf-8")
-            asked_n = {n for n, _, _ in asked}
+            asked_n = {int(k) for k in batch["requests"]}
             ai_batch([x for x in pending if x[0] not in asked_n])
             fg._save_meta(t, meta)
             pending = [x for x in pending if x[0] in asked_n]
@@ -1392,6 +1545,12 @@ def cmd_visuals(target):
             sc.update(narration=s["narration"], visual=s["prompt"])
             if _stage(t, p, s, sc, meta):
                 text, rows = _rows(t)
+    for s in rows:   # owner 2026-12-14: one more medium before the unchecked stand-in - a stylized picture
+        if not _have(meta, t, s) and s["mode"] != "explainer" and s["asset"].endswith(".jpg"):
+            sc = dict(p["scenes"][s["n"] - 1]) if s["n"] - 1 < len(p["scenes"]) else {}
+            sc.update(narration=s["narration"], visual=s["prompt"])
+            vl.TRACE = ladder.setdefault(s["n"], {"tried": []})["tried"]
+            _stylized(t, s, sc, sc, meta)
     for s in rows:
         if not _have(meta, t, s):
             try:

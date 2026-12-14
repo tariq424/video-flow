@@ -70,6 +70,23 @@ def _wav_seconds(wav):
     return int(st["duration_ts"]) / int(st["sample_rate"])
 
 
+def lines_sha1(lines):
+    """The narration lines an mp3 was voiced from (so an early run - topic_video starts the voice-over while the
+    pictures are fetched - is not voiced a second time by the build's own TTS step)."""
+    lines = [l.strip() for l in lines if l and l.strip()]
+    return hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def up_to_date(lines, out_mp3, voice=None):
+    """out_mp3 was already voiced from exactly these lines with this voice -> True."""
+    try:
+        m = json.load(open(str(out_mp3) + ".meta.json", encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (os.path.isfile(out_mp3) and m.get("lines_sha1") == lines_sha1(lines)
+            and m.get("voice") == (voice or DEFAULT_VOICE))
+
+
 def synth(lines, out_mp3, voice=None):
     """Voice each line separately -> one out_mp3 + <out>.meta.json with the
     audio sha1 (provenance) and per-line "segments" in seconds.
@@ -117,7 +134,7 @@ def synth(lines, out_mp3, voice=None):
     digest = hashlib.sha1(open(out_mp3, "rb").read()).hexdigest()
     text = " ".join(spoken)
     meta = {"sha1": digest, "chars": len(text), "voice": voice,
-            "segments": segments, "total_s": round(sum(segments), 4)}
+            "segments": segments, "total_s": round(sum(segments), 4), "lines_sha1": lines_sha1(lines)}
     with open(str(out_mp3) + ".meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f)
     print(f"TTS: {len(segments)} scene segment(s), {sum(segments):.2f}s total; "
@@ -133,6 +150,9 @@ if __name__ == "__main__":
     voice = sys.argv[3] if len(sys.argv) > 3 else None
     with open(script_path, encoding="utf-8") as f:
         lines = f.read().splitlines()
+    if up_to_date(lines, out_path, voice):
+        print(f"TTS: {out_path} was already voiced from this script (early start) - kept", flush=True)
+        sys.exit(0)
     print(f"TTS: voicing {sum(1 for l in lines if l.strip())} scene line(s) "
           f"with {voice or DEFAULT_VOICE} ...", flush=True)
     text = synth(lines, out_path, voice)

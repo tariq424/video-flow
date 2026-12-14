@@ -40,12 +40,39 @@ def _wrap(d, text, font, width):
     return lines + [cur] if cur else lines
 
 
+def _lift(im, floor=60):
+    """owner 2026-12-14 (a card is NEVER black): a dark picture blended toward the card's shade came out near black (mean luma
+    15-25); lift it until its mean luma is at least `floor`."""
+    from PIL import ImageEnhance, ImageStat
+    m = ImageStat.Stat(im.convert("L")).mean[0]
+    return ImageEnhance.Brightness(im).enhance(min(6.0, floor / max(m, 1.0))) if m < floor else im
+
+
 def _bg(still):
     if still and os.path.exists(still):
         im = Image.open(still).convert("RGB").resize((W, H))
         im = im.filter(ImageFilter.GaussianBlur(18))
-        return Image.blend(im, Image.new("RGB", (W, H), (8, 10, 14)), 0.55)
-    return Image.new("RGB", (W, H), (14, 17, 22))
+        return _lift(Image.blend(im, Image.new("RGB", (W, H), (8, 10, 14)), 0.55))
+    return _lit_gradient()   # owner 2026-12-14: a card is NEVER black
+
+
+def _lit_gradient(seed=None):
+    """No picture to blur: a deep two-colour gradient with soft light blooms (as Video Studio's cards), never a flat dark fill."""
+    import random
+    from PIL import ImageDraw
+    rnd = random.Random(seed)
+    a, b = rnd.choice([((18, 52, 86), (92, 38, 110)), ((12, 70, 72), (30, 40, 110)), ((90, 44, 24), (40, 26, 80))])
+    g = Image.new("RGB", (64, 36)); px = g.load()
+    for y in range(36):
+        for x in range(64):
+            t = x / 64 * 0.65 + y / 36 * 0.35
+            px[x, y] = tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+    im = g.resize((W, H), Image.BICUBIC)
+    glow = Image.new("RGB", (W, H)); d = ImageDraw.Draw(glow)
+    for _ in range(5):
+        r = rnd.randint(H // 6, H // 2); x, y = rnd.randint(0, W), rnd.randint(0, H)
+        d.ellipse((x - r, y - r, x + r, y + r), fill=tuple(min(255, int(v * 1.8)) for v in rnd.choice((a, b))))
+    return Image.blend(im, glow.filter(ImageFilter.GaussianBlur(H // 8)), 0.35)
 
 
 def title_card(title, still, out):

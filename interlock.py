@@ -185,6 +185,17 @@ def gpu(desc, log=print, after=None):
             lk.release()
 
 
+def gpu_busy():
+    """Owner, 2026-12-14 ("do not pend if something holds you"): who holds the shared GPU lock right now, without
+    waiting -> the holder's meta (truthy) when another job has it, else None. Callers use it to route GPU-free work
+    first, or to pick a rung that needs no GPU, instead of standing in the queue."""
+    lk = Lock("gpu")
+    if lk.acquire("video-factory: GPU probe", wait=False):
+        lk.release()
+        return None
+    return holder("gpu") or {"desc": "another job"}
+
+
 def describe(meta):
     """A holder's meta -> 'topic plan (pid 123, since 22:29:33)'."""
     if not meta:
