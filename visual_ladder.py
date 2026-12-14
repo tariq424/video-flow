@@ -12,11 +12,25 @@ For each scene that does not need a recurring character, cheapest first:
   (5. motion        - the factory build turns every still into Blender camera moves)
 Every candidate is checked by the local vision model (Ollama qwen2.5vl:7b) before it is used: it must show what the
 narration says and carry no readable text, logos or watermarks. A rung whose candidates all fail falls to the next.
+
+Wide net, fast checks (owner, 2026-12-13: "cast a wide net, just like video studio" + "speed up"):
+  * every one of a shot's three searches runs (Pexels for the first two, Pixabay for all), plus Internet Archive
+    public-domain films for the first; the results are interleaved and ranked by meaning before any download;
+  * real photos search the shot's archive phrase AND its stock phrases (Openverse + Commons);
+  * the judge accepts a related scene of the same kind or a fitting mood ("partly"), not only the exact shot;
+    wrong era, a different event, violence, overlays and the shot's "avoid" list still reject;
+  * a clip is judged on 4 frames (a 2x2 sheet), and one that cuts to another scene is rejected;
+  * candidates download in parallel, the vision model stays loaded for a scene's looks (GPU lock held only then),
+    and the judge/ranker use DeepSeek's fast non-thinking model (about 1 s instead of about 25 s).
 """
 import base64
+import contextlib
+import concurrent.futures as cf
 import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -31,15 +45,22 @@ VISION_MODEL = "qwen2.5vl:7b"
 OK_LIC = {"cc0": 0, "pdm": 0, "by": 1, "by-sa": 2}
 LIC_NAME = {"cc0": "CC0", "pdm": "Public domain", "by": "CC BY", "by-sa": "CC BY-SA"}
 MIN_W = 1200
+FAST_MODEL = "deepseek-chat"   # judge + ranking: a short yes/no answer needs no thinking (0.6 s vs 26 s, 2026-12-13)
+TOP = 6                        # candidates per shot that get downloaded and looked at
 
 
 TRACE = []   # every rung attempt of the current scene ("photo commons: does not fit ..."), read by topic_video
 
 
+import threading
+_TL = threading.local()   # a prefetch thread collects its trail lines here (replayed into the right beat later)
+
+
 def log(msg):
     print(msg, flush=True)
     if msg.startswith("    "):
-        TRACE.append(msg.strip())
+        buf = getattr(_TL, "buf", None)
+        (buf if buf is not None else TRACE).append(msg.strip())
 
 
 def _key(name):
@@ -64,21 +85,42 @@ DESCRIBE = """Look at this picture and reply with ONLY JSON:
   nor do the thin black crosshair marks printed on old space and survey photographs,
  "garbled": true or false - obviously melted or deformed objects, warped faces, extra limbs, impossible geometry?}"""
 
+# a stock clip is looked at as 4 frames in order (a 2x2 sheet: top-left, top-right, bottom-left, bottom-right), as
+# Video Studio does - one frame can miss a cut to a title card or to something unrelated
+DESCRIBE_CLIP = """These are 4 frames, in order, from one short video clip, laid out as a 2x2 grid (read left to right,
+top to bottom). Describe the CLIP, not the grid. Reply with ONLY JSON:
+{"thing": "max 6 words: the physical thing filmed (e.g. 'a street scene', 'a printing press', 'a sign with text')",
+ "text_share": "none", "little" or "lots" - how much of the frames is readable text,
+ "seen": "max 25 words: what the clip shows - subject, action, setting, era/period cues (clothes, vehicles,
+  technology), mood. Describe what you SEE; never repeat words you read in the frames",
+ "overlay": true or false - text, a caption, a title card, a watermark, a channel logo or screen UI laid OVER the video?
+  Signs that belong in the scene do NOT count,
+ "same_scene": true or false - do all 4 frames come from the same continuous scene (no hard cut to something unrelated)?,
+ "garbled": true or false - glitchy, melted or deformed images, warped faces?}"""
+
 JUDGE = """A documentary video needs a picture for this shot.
-SHOT: "{shot}"
+SHOT (the ideal picture): "{shot}"
 NARRATION over it: "{narration}"
 {era}A candidate picture shows: "{seen}"
-Could a viewer accept this picture as the shot? The same kind of subject and setting is enough; it need not match every
-detail. Reject it when:
+Would a viewer find it a sensible illustration of the NARRATION? It does not have to be the exact shot:
+- "yes": it shows what the shot or the narration is about;
+- "partly": a related scene of the same kind AND of the right era (the same kind of place, object, activity or people
+  of that time) or a fitting mood for the narration - e.g. an old printing press for a line about a pamphlet, a synagogue interior for a
+  line about the rabbinate, a parliament chamber for a line about a law;
+- "no": reject it when
 - it shows something clearly different, or a clearly different EVENT of the story than this narration describes (a
   launch is not a splashdown, a view of the Moon's surface from orbit is not two spacecraft docking, a training photo is
   not the mission). The same place or vehicle just before or after the moment is fine;
+- it shows a recognisable place, building or landmark that is not the one the narration is about;
+- its main subject is one person who would be taken to BE someone the narration names (a stranger must not stand in
+  for a real person); crowds, hands, places and objects are fine;
 - it is the wrong era: ships, aircraft, spacecraft, vehicles, equipment, clothing or technology that look newer than
-  the time of the story;
+  the time of THIS narration (the years it names count, also when written in words: "nineteen oh three" is 1903) - a
+  modern polling station, office, phone or car never stands in for an old event;
 - it shows violence being done to people (a weapon aimed at or firing on people, victims falling, bodies, blood) -
   a documentary never shows a real attack happening;
 - it has the wrong mood;{avoid}
-Reply with ONLY JSON: {{"fits": "yes" or "no", "why": "max 12 words"}}"""
+Reply with ONLY JSON: {{"fits": "yes", "partly" or "no", "why": "max 12 words"}}"""
 
 # owner, 2026-12-12 ("very few matching renditions"): a photo taken from a file or article NAMED after the person the line
 # is about IS that person - the vision model cannot know faces, so it is never asked who it is, only whether the picture
@@ -130,23 +172,101 @@ def _yes(v):
     return str(v).strip().lower() in ("true", "yes", "1")
 
 
-def check(image_path, narration, shot="", era=None, person="", avoid=""):
-    """-> (ok, reason). Fails closed: a picture that cannot be described or judged is not used."""
+_VS = {"depth": 0}   # > 0 while a vision session holds the GPU lock with the model loaded
+
+
+def _unload_vision():
+    try:
+        requests.post(OLLAMA + "/api/generate", timeout=60, json={"model": VISION_MODEL, "keep_alive": 0})
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def vision_session(desc):
+    """Several looks in a row with the vision model kept loaded (a cold load is ~15 s, a warm look ~2 s). The shared GPU
+    lock (Video Studio's) is held for the session and the model is unloaded before it is released. Nests."""
+    if _VS["depth"]:
+        _VS["depth"] += 1
+        try:
+            yield
+        finally:
+            _VS["depth"] -= 1
+        return
+    import interlock
+    with interlock.gpu("vision checks (%s)" % desc, log=log, after=_unload_vision):
+        _VS["depth"] = 1
+        try:
+            yield
+        finally:
+            _VS["depth"] = 0
+
+
+def _look(b64, prompt, name):
+    body = {"model": VISION_MODEL, "stream": False, "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+            "options": {"temperature": 0.1, "num_predict": 200}}
+    if _VS["depth"]:   # inside a session: the lock is held and the model stays loaded until the session ends
+        return requests.post(OLLAMA + "/api/chat", timeout=240, json=dict(body, keep_alive="5m"))
+    # GPU interlock (owner, 2026-11-23): outside a session the shared GPU lock is held only for this one look, and
+    # keep_alive 0 makes Ollama unload the model as soon as it answers - the VRAM is free again when the lock is.
+    import interlock
+    with interlock.gpu("vision check (%s)" % name):
+        return requests.post(OLLAMA + "/api/chat", timeout=240, json=dict(body, keep_alive=0))
+
+
+def fast_ask(prompt, max_tokens=800):
+    """DeepSeek's fast non-thinking model for short judgements; the default model if it fails."""
+    from deepseek_client import ask
+    try:
+        r = ask(prompt, max_tokens=max_tokens, model=FAST_MODEL)
+        if r and r.strip():
+            return r
+    except Exception:
+        pass
+    return ask(prompt, max_tokens=2000)
+
+
+def clip_duration(mp4):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(mp4)],
+                           capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip() or 0) or 6.0
+    except Exception:
+        return 6.0
+
+
+def clip_sheet(mp4, dur, out):
+    """4 frames of a clip (at 15/38/62/85 %) as one 2x2 sheet -> True when made."""
+    out = Path(out)
+    parts = []
+    for i, f in enumerate((0.15, 0.38, 0.62, 0.85)):
+        p = out.with_name(f"{out.stem}_{i}.jpg")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, (dur or 4) * f):.2f}", "-i", str(mp4),
+                        "-frames:v", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                        "-q:v", "3", str(p)], capture_output=True)
+        if not p.is_file():
+            return False
+        parts.append(p)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *sum((["-i", str(p)] for p in parts), []), "-filter_complex",
+                    "[0][1][2][3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0", "-q:v", "3", str(out)], capture_output=True)
+    for p in parts:
+        p.unlink(missing_ok=True)
+    return out.is_file()
+
+
+def check(image_path, narration, shot="", era=None, person="", avoid="", clip=False):
+    """-> (ok, reason). Fails closed: a picture that cannot be described or judged is not used.
+    clip=True: image_path is a 2x2 sheet of 4 frames from one clip (clip_sheet)."""
     era = ERA if era is None else era
     try:
         b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
-        # GPU interlock (owner, 2026-11-23): the shared GPU lock (Video Studio's) is held only for this one look, and
-        # keep_alive 0 makes Ollama unload the model as soon as it answers - the VRAM is free again when the lock is.
-        import interlock
-        with interlock.gpu("vision check (%s)" % Path(image_path).name):
-            r = requests.post(OLLAMA + "/api/chat", timeout=240, json={
-                "model": VISION_MODEL, "stream": False, "keep_alive": 0,
-                "messages": [{"role": "user", "content": DESCRIBE, "images": [b64]}],
-                "options": {"temperature": 0.1, "num_predict": 160}})
+        r = _look(b64, DESCRIBE_CLIP if clip else DESCRIBE, Path(image_path).name)
         txt = r.json()["message"]["content"]
         j = json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
     except Exception as e:
         return False, f"check unavailable ({str(e)[:60]})"
+    if clip and str(j.get("same_scene", "true")).strip().lower() in ("false", "no", "0"):
+        return False, f"cuts to another scene ({str(j.get('seen', ''))[:70]})"
     seen = str(j.get("seen", ""))[:160]
     thing = str(j.get("thing", "")).lower()
     # 2026-11-22: a historical plaque (a green sign full of text) passed as "the Molasses Flood" because the model read
@@ -159,7 +279,6 @@ def check(image_path, narration, shot="", era=None, person="", avoid=""):
         return False, f"text/watermark over the picture (shows {seen[:80]})"
     if _yes(j.get("garbled")):
         return False, f"garbled (shows {seen[:80]})"
-    from deepseek_client import ask
     v, err = None, ""
     for _ in range(2):   # DeepSeek now and then returns an empty answer: ask once more
         try:
@@ -171,14 +290,17 @@ def check(image_path, narration, shot="", era=None, person="", avoid=""):
                                       avoid=avoid_line.replace('"', "'"),
                                       narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"),
                                       era=f"The story happens in {era}.\n" if era else "")
-            reply = ask(prompt, max_tokens=2000)
+            reply = fast_ask(prompt)
             v = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])
             break
         except Exception as e:
             err = str(e)[:60]
     if v is None:
         return False, f"judge unavailable ({err})"
-    if not _yes(v.get("fits")):
+    fit = str(v.get("fits", "")).strip().lower()
+    if fit == "partly" and not person:   # a related scene or a fitting mood (Video Studio's "partly")
+        return True, f"ok (related) - {seen[:85]}"
+    if not _yes(fit):
         return False, f"does not fit: {str(v.get('why', ''))[:70]} (shows {seen[:70]})"
     return True, f"ok - {seen[:90]}"
 
@@ -203,7 +325,10 @@ def _pexels(q, n=8):
                            key=lambda f: abs((f.get("width") or 0) - 1920))
             if files and 4 <= (v.get("duration") or 0) <= 60:
                 slug = re.sub(r"[-\d]+$", "", (v.get("url") or "").rstrip("/").split("/")[-1]).replace("-", " ")
-                out.append({"src": "pexels", "url": files[0]["link"], "desc": slug, "dur": v["duration"],
+                small = sorted([f for f in v.get("video_files", []) if (f.get("width") or 0) >= 600 and f.get("file_type") == "video/mp4"],
+                               key=lambda f: f.get("width") or 0)
+                out.append({"src": "pexels", "url": files[0]["link"], "preview": small[0]["link"] if small else files[0]["link"],
+                            "desc": slug, "dur": v["duration"],
                             "credit": f"Video: {v.get('user', {}).get('name', 'Pexels')} on Pexels ({v.get('url')})"})
         return out
     except Exception as e:
@@ -221,8 +346,9 @@ def _pixabay(q, n=8):
         out = []
         for v in r.json().get("hits", []):
             f = (v.get("videos") or {}).get("large") or (v.get("videos") or {}).get("medium") or {}
+            sm = (v.get("videos") or {}).get("tiny") or (v.get("videos") or {}).get("small") or {}
             if f.get("url") and (f.get("width") or 0) >= 1280 and 4 <= (v.get("duration") or 0) <= 60:
-                out.append({"src": "pixabay", "url": f["url"], "desc": v.get("tags", ""), "dur": v["duration"],
+                out.append({"src": "pixabay", "url": f["url"], "preview": sm.get("url") or f["url"], "desc": v.get("tags", ""), "dur": v["duration"],
                             "credit": f"Video: {v.get('user', 'Pixabay')} on Pixabay ({v.get('pageURL')})"})
         return out
     except Exception as e:
@@ -230,56 +356,222 @@ def _pixabay(q, n=8):
         return []
 
 
-def _rank(cands, narration, ask):
-    """DeepSeek orders the candidates by how well their description fits the narration (cheap, no download)."""
+IA_UA = {"User-Agent": "VideoFactory/1.0 (https://github.com/tariq424/video-flow; personal narrated-video tool)"}
+
+
+def _ia_licence(url):
+    """Only public domain: CC0 or the Public Domain Mark (anything else - no licence, NC/ND, BY - is skipped)."""
+    u = (url or "").lower()
+    return "cc0" if "publicdomain/zero" in u else "pdm" if "creativecommons.org/publicdomain/" in u else None
+
+
+def _ia_txt(v):
+    if isinstance(v, list):
+        v = " ".join(map(str, v))
+    return re.sub(r"<[^>]+>", " ", str(v or "")).strip()
+
+
+_STOP = {"the", "a", "an", "of", "in", "on", "at", "with", "and", "for", "to", "from", "by", "into", "over"}
+
+
+def short_q(q, k=3):
+    """The first k content words of a search phrase - archive and photo libraries match EVERY word, so a 6-word stock
+    phrase finds nothing there ("Israeli Supreme Court building Jerusalem exterior" -> 0, "Israeli Supreme Court" -> 11)."""
+    return " ".join([w for w in re.findall(r"[A-Za-z0-9'-]+", q or "") if w.lower() not in _STOP][:k])
+
+
+def _archive_films(q, n=5, budget=40):
+    """Internet Archive public-domain films (Prelinger Archives first) - old newsreels and documentaries, the library
+    most likely to have real footage of a story's own era. Written for this project after Video Studio's archive.py."""
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", short_q(q)) if len(w) > 2]
+    if not words:
+        return []
+    t_end = time.time() + budget
+    docs = []
+    for coll in ("prelinger", None):
+        query = f"({' AND '.join(words)}) AND mediatype:(movies) AND licenseurl:*publicdomain*"
+        if coll:
+            query = f"collection:{coll} AND " + query
+        try:
+            r = requests.get("https://archive.org/advancedsearch.php", headers=IA_UA, timeout=20, params={
+                "q": query, "fl[]": ["identifier", "title", "licenseurl"], "rows": 8, "output": "json"})
+            docs += [d for d in r.json().get("response", {}).get("docs", []) if _ia_licence(d.get("licenseurl"))]
+        except Exception as e:
+            log(f"    archive: search failed ({str(e)[:60]})")
+        if len(docs) >= n:
+            break
+    out, seen = [], set()
+    for d in docs:
+        if len(out) >= n or time.time() > t_end:
+            break
+        ident = d["identifier"]
+        if ident in seen:
+            continue
+        seen.add(ident)
+        try:
+            m = requests.get(f"https://archive.org/metadata/{ident}", headers=IA_UA, timeout=15).json()
+        except Exception:
+            continue
+        md = m.get("metadata") or {}
+        if not _ia_licence(md.get("licenseurl")):
+            continue   # re-checked on the item itself
+        best = None
+        for f in m.get("files") or []:
+            name = f.get("name", "")
+            if not name.lower().endswith(".mp4"):
+                continue
+            try:
+                h, ln = int(float(f.get("height") or 0)), f.get("length") or 0
+                ln = sum(float(x) * 60 ** i for i, x in enumerate(reversed(str(ln).split(":")))) if ":" in str(ln) else float(ln)
+            except ValueError:
+                continue
+            if h >= 360 and ln >= 6 and (best is None or h > best[0]):
+                best = (h, ln, name)
+        if not best:
+            continue
+        page = f"https://archive.org/details/{ident}"
+        title = _ia_txt(md.get("title"))[:90] or ident
+        out.append({"src": "archive", "url": f"https://archive.org/download/{ident}/" + requests.utils.quote(best[2]),
+                    "dur": best[1], "page": page, "film": True,
+                    "desc": (title + ". " + _ia_txt(md.get("subject"))[:100] + ". " + _ia_txt(md.get("description"))[:140]).strip(),
+                    "credit": f"Film: {title} ({_ia_txt(md.get('creator'))[:50] or 'Internet Archive'}), public domain, "
+                              f"Internet Archive ({page})"})
+    return out
+
+
+def _rank(cands, narration, ask=None, shot=""):
+    """DeepSeek orders the candidates by their library title / tags (cheap, no download): literal matches first, then a
+    related scene or a fitting mood - as Video Studio ranks them."""
     if len(cands) <= 1:
         return cands
-    listing = "\n".join(f"{i}: {c['desc'][:120]}" for i, c in enumerate(cands))
+    listing = "\n".join(f"{i}: [{c['src']}] {c['desc'][:120]}" for i, c in enumerate(cands))
     try:
-        reply = ask(f"Narration: \"{narration}\"\n\nStock items (index: description):\n{listing}\n\n"
-                    "Which items could illustrate this narration? Answer with ONLY a JSON list of indexes, best first, "
-                    "leaving out items that do not fit. [] if none fit.", max_tokens=200)
+        reply = fast_ask(f"Narration: \"{narration}\"\n" + (f"Ideal shot: \"{shot[:300]}\"\n" if shot else "") +
+                         (f"The story happens in {ERA}.\n" if ERA else "") +
+                         f"\nCandidate clips/photos (index: [library] title or tags):\n{listing}\n\n"
+                         "You are a documentary editor. Which candidates could illustrate this narration? Literal matches "
+                         "first, then related scenes of the same kind or a fitting mood. Leave out unrelated subjects, "
+                         "clearly modern things in a historical story, people posing for the camera, tutorials and title "
+                         "cards. Answer with ONLY a JSON list of indexes, best first. [] if none could fit.", max_tokens=300)
         idx = json.loads(reply[reply.find("["):reply.rfind("]") + 1])
         return [cands[i] for i in idx if isinstance(i, int) and 0 <= i < len(cands)]
     except Exception:
         return cands
 
 
-def wide_search(queries, want=8):
-    """owner, 2026-12-13 ("cast a wider net"): the most specific search first, the broader phrasings only while fewer than
-    `want` candidates came back - the Pexels hourly limit stays far away. Duplicates dropped; specific ones first."""
+def wide_search(queries, want=30):
+    """owner, 2026-12-13 ("cast a wide net, just like video studio"): EVERY phrasing runs - Pixabay for all three,
+    Pexels for the first two (its 200 searches/hour stay far away), Internet Archive films for the first - and the
+    lists are interleaved, so a broad phrasing's good match is not buried under the specific one's near misses."""
+    lists = []
+    for i, q in enumerate(queries[:3]):
+        if i < 2:
+            lists.append(_pexels(q))
+        lists.append(_pixabay(q))
+        if i == 0:
+            lists.append(_archive_films(q))
     out, seen = [], set()
-    for q in queries:
-        for c in _pexels(q) + _pixabay(q):
-            if c["url"] not in seen:
-                seen.add(c["url"])
-                out.append(c)
-        if len(out) >= want:
-            break
+    for k in range(max(map(len, lists), default=0)):
+        for l in lists:
+            if k < len(l) and l[k]["url"] not in seen:
+                seen.add(l[k]["url"])
+                out.append(l[k])
+    return out[:want]
+
+
+def _fetch_clip(c, dest, preview=True):
+    """Download one candidate clip - its small preview file for the check, the HD file for the winner. An archive film is
+    cut to a 20 s piece without downloading the whole film (that piece is also what the video uses)."""
+    dest = Path(dest)
+    if c.get("film"):
+        start = 0.0 if c["dur"] < 60 else min(c["dur"] * 0.3, 120.0)
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.1f}", "-t", "20", "-i", c["url"], "-an",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", str(dest)], capture_output=True, timeout=75)
+        except subprocess.TimeoutExpired:
+            dest.unlink(missing_ok=True)
+            return False
+        c["dur"] = min(20.0, max(0.0, c["dur"] - start))
+        return dest.is_file() and dest.stat().st_size > 50000
+    data = requests.get(c.get("preview") if preview and c.get("preview") else c["url"], headers=UA, timeout=180).content
+    if len(data) < 30000:
+        return False
+    dest.write_bytes(data)
+    return True
+
+
+# ------------------------------------------------------------------ fetch first, look later (owner, 2026-12-13:
+# "collect all the assets which did not require GPU first"). prefetch() searches, ranks and downloads every rung's
+# candidates for a shot with no GPU at all; topic_video runs it for every shot in parallel BEFORE any vision check, then
+# checks them all in one GPU session. A rung called for a shot that was not prefetched fetches live, as before.
+PRE = {}
+
+
+def _skey(scene):
+    import hashlib
+    return hashlib.sha1((str(scene.get("visual", "")) + "|" + str(scene.get("narration", ""))).encode("utf-8")).hexdigest()[:16]
+
+
+def _parallel(fn, items, workers=4, budget=120):
+    """fn(item) for every item in parallel -> results in item order (None for a failure or one slower than budget)."""
+    ex = cf.ThreadPoolExecutor(workers)
+    futs = [ex.submit(fn, x) for x in items]
+    cf.wait(futs, timeout=budget)
+    out = []
+    for f in futs:
+        try:
+            out.append(f.result(timeout=0) if f.done() else None)
+        except Exception:
+            out.append(None)
+    ex.shutdown(wait=False, cancel_futures=True)
     return out
 
 
-def stock_video(scene, out_mp4, ask, tmp):
+def stock_prefetch(scene, d):
+    """No GPU: search every phrasing, rank, download the top candidates' small previews + 4-frame sheets."""
     qs = [q for q in (scene.get("queries") or [scene.get("stock") or ""]) if q]
-    if not qs or not (_key("pexels_api_key") or _key("pixabay_api_key")):
+    if not qs:
+        return []
+    pool = wide_search(qs)
+    cands = [c for c in _rank(pool, scene["narration"], shot=scene.get("visual", "")) if not taken(c)][:TOP]
+    if not cands:
+        log(f"    stock: nothing that could fit among {len(pool)} result(s)")
+        return []
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+
+    def prep(ic):
+        i, c = ic
+        mp4, sheet = d / f"stock_{i}.mp4", d / f"stock_{i}.jpg"
+        return (c, mp4, sheet) if _fetch_clip(c, mp4) and clip_sheet(mp4, c["dur"], sheet) else None
+
+    got = _parallel(prep, list(enumerate(cands)), workers=3, budget=150)
+    for c, g in zip(cands, got):
+        if not g:
+            log(f"    stock {c['src']}: could not be downloaded in time")
+    return [g for g in got if g]
+
+
+def stock_video(scene, out_mp4, ask, tmp):
+    k = _skey(scene)
+    items = PRE[k].get("stock") if k in PRE and "stock" in PRE[k] else stock_prefetch(scene, Path(tmp) / "stock_live")
+    if not items:
         return None
-    cands = [c for c in _rank(wide_search(qs), scene["narration"], ask) if not taken(c)][:5]
-    for c in cands:
-        try:
-            data = requests.get(c["url"], headers=UA, timeout=180).content
-            if len(data) < 100000:
+    with vision_session("stock clips"):
+        for c, mp4, sheet in items:
+            if taken(c) or not Path(sheet).is_file():
                 continue
-            Path(out_mp4).write_bytes(data)
-            fr = Path(tmp) / "stock_check.jpg"
-            if not _frame(out_mp4, min(2.0, c["dur"] / 2), fr):
-                continue
-            ok, why = check(fr, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
+            ok, why = check(sheet, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""), clip=True)
             log(f"    stock {c['src']}: {why}")
-            if ok:
-                claim(c)
-                return c
-        except Exception as e:
-            log(f"    stock {c['src']}: {str(e)[:80]}")
+            if not ok:
+                continue
+            try:   # the winner's HD file (the preview stays if that download fails)
+                if c.get("film") or not c.get("preview") or c["preview"] == c["url"] or not _fetch_clip(c, out_mp4, preview=False):
+                    shutil.copyfile(mp4, out_mp4)
+            except Exception:
+                shutil.copyfile(mp4, out_mp4)
+            claim(c)
+            return c
     Path(out_mp4).unlink(missing_ok=True)
     return None
 
@@ -408,51 +700,122 @@ def _person_candidates(name):
     return [c for c in _commons_files([t for t in titles if not skip.search(t)]) if c]
 
 
+def _get_image(c, dest):
+    r = requests.get(c["url"], headers=UA, timeout=60)
+    if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
+        raise RuntimeError(f"download refused (HTTP {r.status_code}, {r.headers.get('content-type', '?')[:30]})")
+    _to_jpg_fit(r.content, dest)
+    return dest
+
+
+def person_prefetch(scene, d):
+    """No GPU: free photos of each named person (Wikipedia lead image, Commons files named after them), downloaded."""
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    jobs = []
+    for name in [str(x).strip() for x in scene.get("people") or [] if str(x).strip()]:
+        jobs += [(name, c, d / f"person_{len(jobs) + i}.jpg") for i, c in enumerate([c for c in _person_candidates(name) if not taken(c)][:5])]
+    got = _parallel(lambda j: _get_image(j[1], j[2]), jobs, workers=4, budget=90)
+    return [(n, c, g) for (n, c, _), g in zip(jobs, got) if g]
+
+
 def person_photo(scene, out_jpg):
     """owner, 2026-12-12: a line about a REAL, named person shows a real photo of THAT person when a free one exists
     (before stock footage or any AI picture). -> candidate or None"""
-    for name in [str(x).strip() for x in scene.get("people") or [] if str(x).strip()]:
-        for c in [c for c in _person_candidates(name) if not taken(c)][:5]:
-            try:
-                r = requests.get(c["url"], headers=UA, timeout=60)
-                if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
+    if not any(str(x).strip() for x in scene.get("people") or []):
+        return None
+    k = _skey(scene)
+    items = PRE[k].get("person") if k in PRE and "person" in PRE[k] else person_prefetch(scene, Path(out_jpg).parent / "person_live")
+    if items:
+        with vision_session("person photos"):
+            for name, c, jpg in items:
+                if taken(c):
                     continue
-                _to_jpg_fit(r.content, out_jpg)
-                ok, why = check(out_jpg, scene["narration"], person=name)
+                ok, why = check(jpg, scene["narration"], person=name)
                 log(f"    person photo ({name}): {why}")
                 if ok:
+                    shutil.copyfile(jpg, out_jpg)
                     claim(c)
                     return c
-            except Exception as e:
-                log(f"    person photo ({name}): {str(e)[:80]}")
     Path(out_jpg).unlink(missing_ok=True)
     return None
+
+
+def photo_prefetch(scene, d):
+    """No GPU: CC / public-domain photo candidates, ranked and downloaded. Wide net (owner, 2026-12-13): the shot's
+    archive phrase (a person, an event and year) AND short forms of its stock phrases - before, a shot without an archive
+    phrase got no photo search at all. Openverse for the first two phrases (its anonymous daily allowance), Commons for all."""
+    qs = []
+    for q in [scene.get("photo") or ""] + [short_q(x) for x in list(scene.get("queries") or [scene.get("stock") or ""])[:3]]:
+        if q and q.lower() not in [x.lower() for x in qs]:
+            qs.append(q)
+    if not qs:
+        return []
+    lists = _parallel(lambda j: j[0](j[1]), [(_openverse, q) for q in qs[:2]] + [(_commons, q) for q in qs], workers=4, budget=60)
+    pool, seen = [], set()
+    lists = [l or [] for l in lists]
+    for k in range(max(map(len, lists), default=0)):
+        for l in lists:
+            if k < len(l) and l[k]["url"] not in seen:
+                seen.add(l[k]["url"])
+                pool.append(l[k])
+    cands = [c for c in _rank(pool[:30], scene["narration"], shot=scene.get("visual", "")) if not taken(c)][:TOP]
+    if not cands:
+        if pool:
+            log(f"    photo: nothing that could fit among {len(pool)} result(s)")
+        return []
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    got = _parallel(lambda ic: _get_image(ic[1], d / f"photo_{ic[0]}.jpg"), list(enumerate(cands)), workers=3, budget=90)
+    return [(c, g) for c, g in zip(cands, got) if g]
 
 
 def real_photo(scene, out_jpg, ask):
-    q = scene.get("photo") or ""
-    if not q:
-        return None
-    cands = _openverse(q) or []
-    if len(cands) < 3:
-        cands += _commons(q)
-    for c in [c for c in _rank(cands, scene["narration"], ask) if not taken(c)][:5]:
-        try:
-            r = requests.get(c["url"], headers=UA, timeout=60)
-            if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
-                log(f"    photo {c['src']}: download refused (HTTP {r.status_code}, {r.headers.get('content-type', '?')[:30]})")
-                continue
-            _to_jpg_fit(r.content, out_jpg)
-            ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
-            log(f"    photo {c['src']}: {why}")
-            if ok:
-                claim(c)
-                return c
-        except Exception as e:
-            log(f"    photo {c['src']}: {str(e)[:80]}")
+    k = _skey(scene)
+    items = PRE[k].get("photo") if k in PRE and "photo" in PRE[k] else photo_prefetch(scene, Path(out_jpg).parent / "photo_live")
+    if items:
+        with vision_session("photos"):
+            for c, jpg in items:
+                if taken(c):
+                    continue
+                ok, why = check(jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
+                log(f"    photo {c['src']}: {why}")
+                if ok:
+                    shutil.copyfile(jpg, out_jpg)
+                    claim(c)
+                    return c
     Path(out_jpg).unlink(missing_ok=True)
     return None
 
+
+def prefetch(scene, d, rungs=("person", "stock", "photo")):
+    """Every rung's candidates for one shot, no GPU -> PRE[shot]. Safe to run for many shots at once."""
+    k = _skey(scene)
+    d = Path(d) / k
+    got = {"log": []}
+    _TL.buf = got["log"]
+    try:
+        _prefetch(scene, d, rungs, got)
+    finally:
+        _TL.buf = None
+    PRE[k] = got
+    return sum(len(v) for kk, v in got.items() if kk != "log")
+
+
+def replay(scene):
+    """The prefetch's trail lines (searches with nothing usable, failed downloads) into the current beat's trail."""
+    k = _skey(scene)
+    if k in PRE:
+        TRACE.extend(PRE[k].pop("log", []))
+
+
+def _prefetch(scene, d, rungs, got):
+    if "person" in rungs and scene.get("people"):
+        got["person"] = person_prefetch(scene, d)
+    if "stock" in rungs:
+        got["stock"] = stock_prefetch(scene, d)
+    if "photo" in rungs:
+        got["photo"] = photo_prefetch(scene, d)
 
 # ------------------------------------------------------------------ rung 2b: artist's rendition of a real person
 # owner, 2026-11-23 (as Video Studio does it, our own code): a scene that shows a REAL, named person uses real public
@@ -585,6 +948,11 @@ def cloudflare_still(prompt, out_jpg, account_id):
 
 
 def cloud_still(scene, out_jpg, account_id, tries=2):
+    with vision_session("cloudflare stills"):
+        return _cloud_still(scene, out_jpg, account_id, tries)
+
+
+def _cloud_still(scene, out_jpg, account_id, tries):
     for k in range(tries):
         try:
             cloudflare_still(scene["visual"], out_jpg, account_id)
@@ -604,6 +972,41 @@ def cloud_still(scene, out_jpg, account_id, tries=2):
 # on bing.com/images/create in the factory's own signed-in Chrome profile, after Cloudflare and before Flow. One try per
 # scene; a sign-in / bot-check / content-policy stop turns the rung off for the rest of the run.
 BING_OFF = None   # why Bing is off for this run (set on the first Blocker)
+
+
+def bing_make(scene, out_jpg):
+    """No GPU: Bing makes the picture; it is checked later with the others. -> True when a picture was made."""
+    global BING_OFF
+    if BING_OFF:
+        return False
+    import bing_creator
+    try:
+        data = bing_creator.generate(scene["visual"])
+    except bing_creator.Blocker as e:
+        log(f"    bing creator: {e}")
+        if "content policy" not in str(e):   # a refused prompt only skips this scene
+            BING_OFF = str(e)
+        return False
+    except Exception as e:
+        log(f"    bing creator: {type(e).__name__}: {str(e)[:100]}")
+        return False
+    _to_jpg(data, out_jpg)
+    return True
+
+
+def cloud_make(scene, out_jpg, account_id):
+    """No GPU: one Cloudflare FLUX still; checked later. -> True when made (errors logged by the caller)."""
+    cloudflare_still(scene["visual"], out_jpg, account_id)
+    return Path(out_jpg).is_file()
+
+
+def ai_check(scene, out_jpg, label):
+    """The usual check of a made AI still; a rejected file is removed."""
+    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
+    log(f"    {label}: {why}")
+    if not ok:
+        Path(out_jpg).unlink(missing_ok=True)
+    return ok
 
 
 def bing_still(scene, out_jpg):

@@ -21,9 +21,9 @@ def test_story_era_only_for_past_stories():
 
 
 def test_judge_is_told_the_era_and_the_moment():
-    q = vl.JUDGE.format(shot="s", narration="n", seen="x", era="The story happens in 1969.\n")
-    assert "1969" in q and "EVENT" in q and "wrong era" in q
-    assert "happens in" not in vl.JUDGE.format(shot="s", narration="n", seen="x", era="")
+    q = vl.JUDGE.format(shot="s", narration="n", seen="x", era="The story happens in 1969.\n", avoid="")
+    assert "1969" in q and "EVENT" in q and "wrong era" in q and '"partly"' in q
+    assert "happens in" not in vl.JUDGE.format(shot="s", narration="n", seen="x", era="", avoid="")
 
 
 def test_source_key_same_for_credit_and_item():
@@ -39,7 +39,9 @@ def test_real_photo_never_takes_a_source_another_scene_uses(tmp_path, monkeypatc
     c2 = {"src": "commons", "url": "https://x/2.jpg", "desc": "two", "lic": "pdm", "credit": "Photo: two (https://c/2)"}
     monkeypatch.setattr(vl, "_openverse", lambda q: [c1, c2, dict(c2)])
     monkeypatch.setattr(vl, "_commons", lambda q: [])
-    monkeypatch.setattr(vl, "_rank", lambda c, n, a: c)
+    monkeypatch.setattr(vl, "_rank", lambda c, n, a=None, shot="": c)
+    import contextlib
+    monkeypatch.setattr(vl, "vision_session", lambda d: contextlib.nullcontext())   # never the real GPU lock in a test
     got = []
 
     class R:
@@ -48,6 +50,7 @@ def test_real_photo_never_takes_a_source_another_scene_uses(tmp_path, monkeypatc
         content = b"x"
     monkeypatch.setattr(vl.requests, "get", lambda url, **k: got.append(url) or R())
     monkeypatch.setattr(vl, "_to_jpg", lambda d, o: Path(o).write_bytes(b"j"))
+    monkeypatch.setattr(vl, "_to_jpg_fit", lambda d, o: Path(o).write_bytes(b"j"))
     monkeypatch.setattr(vl, "check", lambda *a, **k: (True, "ok"))
     vl.USED = set()
     vl.claim(c1)

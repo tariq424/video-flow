@@ -22,6 +22,7 @@ is the factory's own (build_video.py --parallax): stills become Blender camera m
 """
 import datetime
 import json
+import contextlib
 import shutil
 import os
 import re
@@ -187,16 +188,37 @@ def explainer_rule(explainer, c):
             .replace("{choices}", " or ".join(f'"{k}"' for k in names)).replace("{hints}", hints))
 
 
+PART_MINUTES = 4   # owner, 2026-12-13 ("it could be as long as 20 minutes"): a 6-minute part's answer came back cut off
+                   # or malformed about half the time (tested), so a video over 6 minutes is outlined first and written
+                   # in parts of about 4 minutes (~20 scenes) each
+
+OUTLINE = """Plan the structure of ONE narrated documentary video of about {minutes} minutes on the topic below, using only
+the research notes. Split it into {n} consecutive parts of roughly equal length that tell one story from a strong opening
+hook to a satisfying end (no repeats between parts). Reply with ONLY JSON:
+{{"title": "short video title", "parts": [{{"title": "part title", "covers": "40-80 words: exactly which facts, events and
+moments this part tells, in order"}}]}} - exactly {n} parts."""
+
+PART_NOTE = """THIS ANSWER IS PART {k} OF {n} of one longer video titled "{title}". The whole outline:
+{outline}
+Write ONLY part {k} ("{part}"): {covers}
+{position}Do not retell what other parts cover. Keep the same "title" in your answer."""
+
+
+def _rules(c, explainer, n_scenes, words):
+    w_lo, w_hi = c["scene_words"]
+    return (PLAN_RULES.replace("{explainer_rule}", explainer_rule(explainer, c))
+            .replace("{max_refs}", str(c["max_references"])).replace("{n_scenes}", str(n_scenes))
+            .replace("{n_min}", str(max(3, int(n_scenes * 0.85)))).replace("{n_max}", str(int(n_scenes * 1.15) + 1))
+            .replace("{w_lo}", str(w_lo)).replace("{w_hi}", str(w_hi)).replace("{words}", str(words)))
+
+
 def plan(topic, minutes, target, explainer="off", legal=False, footage=""):
     c = cfg(target)
     words = int(round(float(minutes) * c["words_per_minute"]))
     w_lo, w_hi = c["scene_words"]
     n_scenes = max(3, round(words / ((w_lo + w_hi) / 2)))
     notes = research(topic)
-    rules = (PLAN_RULES.replace("{explainer_rule}", explainer_rule(explainer, c))
-             .replace("{max_refs}", str(c["max_references"])).replace("{n_scenes}", str(n_scenes))
-             .replace("{n_min}", str(max(3, int(n_scenes * 0.85)))).replace("{n_max}", str(int(n_scenes * 1.15) + 1))
-             .replace("{w_lo}", str(w_lo)).replace("{w_hi}", str(w_hi)).replace("{words}", str(words)))
+    rules = _rules(c, explainer, n_scenes, words)
     ask_text = f"TOPIC (from the owner):\n{topic}\n\nRESEARCH NOTES:\n{notes}\n\nTarget length: {minutes} minutes."
     if footage:   # the owner's own clips (own_clips.py): scenes are written around what they filmed
         ask_text += "\n\n" + footage
@@ -206,9 +228,21 @@ def plan(topic, minutes, target, explainer="off", legal=False, footage=""):
         rules += lm.PLAN_RULE
         if claims:
             ask_text += "\n\nRESEARCH BRIEF (claim | source | visual | licence tag):\n" + lm.brief_text(claims)
+    n_parts = int(-(-float(minutes) // PART_MINUTES)) if float(minutes) > PART_MINUTES + 2 else 1
+    if n_parts == 1:
+        p = _plan_once(ask_text, rules, n_scenes, words)
+    else:
+        p = _plan_parts(ask_text, c, explainer, topic, notes, float(minutes), n_parts, words, rules)
+    p["notes"], p["minutes"], p["topic"] = notes, float(minutes), topic
+    if legal:
+        p["legal"], p["brief"] = True, claims
+    return p
+
+
+def _plan_once(ask_text, rules, n_scenes, words, label=""):
     last = None
     for attempt in range(2):
-        log(f"plan: writing {n_scenes} scenes (~{words} narration words) ..." + (" (retry)" if attempt else ""))
+        log(f"plan{label}: writing {n_scenes} scenes (~{words} narration words) ..." + (" (retry)" if attempt else ""))
         t0 = time.time()
         reply = ask(ask_text if not last else ask_text + f"\n\nYour previous answer was not usable ({last}). "
                     "Answer with the JSON object only.", system=rules, max_tokens=16000)
@@ -218,15 +252,60 @@ def plan(topic, minutes, target, explainer="off", legal=False, footage=""):
             if len(scenes) < 3:
                 raise ValueError(f"only {len(scenes)} usable scene(s)")
             p["scenes"] = scenes
-            log(f"plan: {len(scenes)} scenes, {len(p.get('references') or [])} reference sheet(s) in {time.time() - t0:.0f} s")
-            p["notes"], p["minutes"], p["topic"] = notes, float(minutes), topic
-            if legal:
-                p["legal"], p["brief"] = True, claims
+            log(f"plan{label}: {len(scenes)} scenes, {len(p.get('references') or [])} reference sheet(s) in {time.time() - t0:.0f} s")
             return p
         except Exception as e:
             last = str(e)[:160]
-            log(f"plan: reply not usable - {last}")
+            log(f"plan{label}: reply not usable - {last}")
     raise SystemExit("plan failed: DeepSeek did not return a usable plan twice")
+
+
+def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, rules_all):
+    """A long video: an outline of n_parts parts, then each part written with the same rules as a short video. Recurring
+    references are shared: a later part reuses the earlier parts' names; the explainer cap counts over the whole video."""
+    log(f"plan: {minutes:g} minutes is long - outlining {n_parts} parts, then writing them one by one")
+    o = None
+    for attempt in range(2):
+        try:
+            o = _json_of(ask(OUTLINE.format(minutes=f"{minutes:g}", n=n_parts) + f"\n\nTOPIC:\n{topic}\n\nRESEARCH NOTES:\n{notes}",
+                             max_tokens=12000))
+            if len(o.get("parts") or []) >= 2:
+                break
+        except Exception as e:
+            log(f"plan: outline not usable - {str(e)[:120]}")
+        o = None
+    if not o:
+        raise SystemExit("plan failed: DeepSeek did not return a usable outline twice")
+    parts = o["parts"]
+    title = str(o.get("title") or topic)[:120]
+    outline = "\n".join(f"{i + 1}. {str(x.get('title') or '')}: {str(x.get('covers') or '')}" for i, x in enumerate(parts))
+    w_lo, w_hi = c["scene_words"]
+    pw = int(round(words / len(parts)))
+    ns = max(3, round(pw / ((w_lo + w_hi) / 2)))
+    out = {"title": title, "references": [], "scenes": []}
+    for k, part in enumerate(parts, 1):
+        if k == 1:
+            pos = "This part OPENS the video: it starts with the hook.\n"
+        else:
+            prev = out["scenes"][-1]["narration"] if out["scenes"] else ""
+            pos = (f"This part continues straight on from part {k - 1}, whose last line was: \"{prev[:300]}\" - no new "
+                   "opening hook, no greeting, no recap. ")
+            pos += "This part ENDS the video with a satisfying close.\n" if k == len(parts) else "It does not end the video.\n"
+        if out["references"]:
+            pos += ("Recurring references already drawn (reuse these exact names, add new ones only if needed): "
+                    + ", ".join(r.get("name", "") for r in out["references"]) + ".\n")
+        note = PART_NOTE.format(k=k, n=len(parts), title=title, outline=outline, part=str(part.get("title") or ""),
+                                covers=str(part.get("covers") or ""), position=pos)
+        p = _plan_once(ask_text + "\n\n" + note, _rules(c, explainer, ns, pw), ns, pw, label=f" part {k}/{len(parts)}")
+        have = {str(r.get("name", "")).lower() for r in out["references"]}
+        out["references"] += [r for r in p.get("references") or [] if str(r.get("name", "")).lower() not in have]
+        out["scenes"] += p["scenes"]
+    out["references"] = out["references"][:int(c["max_references"])]
+    keep = {str(r.get("name", "")) for r in out["references"]}
+    for sc in out["scenes"]:
+        sc["refs"] = [r for r in sc.get("refs") or [] if r in keep]
+    log(f"plan: {len(out['scenes'])} scenes in {len(parts)} parts, {len(out['references'])} reference sheet(s)")
+    return out
 
 
 # ------------------------------------------------------------------ hook, repeats, proofreading
@@ -1037,18 +1116,38 @@ def cmd_visuals(target):
             own = oc.match(p["own_clips"], shots, ask, int(cfg(t)["words_per_minute"]))
         except Exception as e:
             log(f"own clips: could not be matched ({str(e)[:140]}) - the usual sources fill every shot")
+    def shot_of(s):
+        i = s["n"] - 1
+        sc = dict(p["scenes"][i]) if i < len(p["scenes"]) else {}
+        sc.update(narration=s["narration"], visual=s["prompt"])
+        return sc, (dict(sc, visual=sc["shot"]) if sc.get("shot") else sc)   # stock and real photos: the shot as written
+
+    # owner, 2026-12-13: "collect all the assets which did not require GPU first". Every shot that will search is
+    # searched, ranked and downloaded now (stock previews, CC photos, named people's photos) - in parallel, no GPU -
+    # and only then are they all looked at, in one GPU session with the vision model kept loaded.
+    if not p.get("legal"):
+        todo = [shot_of(s)[1] for s in rows if s["mode"] != "explainer" and not _have(meta, t, s)
+                and s["n"] not in own and not _refs_of(p, s["n"] - 1)]
+        if todo:
+            t0 = time.time()
+            log(f"pictures: fetching candidates for {len(todo)} shot(s) first (searches + downloads, no GPU) ...")
+            found = vl._parallel(lambda r: vl.prefetch(r, tmp / "pre"), todo, workers=3, budget=1800)
+            log(f"pictures: {sum(x or 0 for x in found)} candidate(s) ready in {time.time() - t0:.0f} s - now checking them")
+    new_gpu = lambda: vl.vision_session("picture checks") if not p.get("legal") else contextlib.nullcontext()
+    gpu = new_gpu()
+    gpu.__enter__()
     for s in rows:
         n, i = s["n"], s["n"] - 1
         vl.TRACE = []                 # a fresh list per beat; visual_ladder.log appends to the current one
         ladder[n] = {"tried": vl.TRACE}
-        sc = dict(p["scenes"][i]) if i < len(p["scenes"]) else {}
-        sc.update(narration=s["narration"], visual=s["prompt"])
-        real = dict(sc, visual=sc["shot"]) if sc.get("shot") else sc   # stock and real photos: the shot as written
+        sc, real = shot_of(s)
+        vl.replay(real)
         if s["mode"] == "explainer":   # [STYLE:<name>]: a 3D explainer made in code - no picture search, no Flow
             import explainer as ex
             if ex.have(t, meta, s):
                 log(f"[{n:02d}] already has its {s.get('style')} explainer")
                 continue
+            gpu.__exit__(None, None, None)   # the explainer render takes the GPU lock itself
             try:
                 ex.prepare(t, s, p.get("title", ""), meta, log=log)   # the beat's "fired" source shows as "explainer"
                 fg._save_meta(t, meta)
@@ -1058,6 +1157,9 @@ def cmd_visuals(target):
                 text = _drop_style_tag(t, n)
                 text, rows_now = _rows(t)
                 s = next(r for r in rows_now if r["n"] == n)
+            finally:
+                gpu = new_gpu()
+                gpu.__enter__()
         if _have(meta, t, s):
             log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
             continue
@@ -1135,60 +1237,118 @@ def cmd_visuals(target):
             credits.append(c["credit"])
             continue
         pending.append((n, sc, real))   # no real picture yet: Koda next, then the AI rungs
+    gpu.__exit__(None, None, None)
+    shutil.rmtree(tmp / "pre", ignore_errors=True)
+    vl.PRE.clear()
     fg._save_meta(t, meta)
 
+    def ai_batch(items):
+        """The AI rungs for several scenes: Cloudflare (two tries), Bing Image Creator, a STAGE scene, then Flow.
+        Owner, 2026-12-13 ("collect all the assets which did not require GPU first"): every scene's picture is MADE
+        first (Cloudflare in parallel, Bing one after another - no GPU), then they are all checked in one GPU session."""
+        if not items:
+            return
+        srow = {r["n"]: r for r in _rows(t)[1]}
+        left = list(items)
+
+        def cf_make(it):
+            n = it[0]
+            vl._TL.buf = ladder[n]["tried"]
+            try:
+                return vl.cloud_make(it[1], t / srow[n]["asset"], acct)
+            except Exception as e:
+                vl.log(f"    cloudflare: {str(e)[:100]}")
+                return False
+            finally:
+                vl._TL.buf = None
+
+        def check_all(made, label, source):
+            nxt = []
+            if any(made):
+                with vl.vision_session("AI stills"):
+                    for it, ok in zip(left, made):
+                        n, sc, _ = it
+                        vl.TRACE = ladder[n]["tried"]
+                        if ok and vl.ai_check(sc, t / srow[n]["asset"], label):
+                            meta[srow[n]["asset"]] = {"prompt_hash": srow[n]["hash"], "source": source, "ts": now()}
+                        else:
+                            nxt.append(it)
+                return nxt
+            return list(left)
+
+        for k in range(2):
+            if not left or vl.CF_EXHAUSTED:
+                break
+            log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
+            left = check_all(vl._parallel(cf_make, left, workers=4, budget=300), f"cloudflare (try {k + 1})", "cloudflare")
+        if left and not vl.BING_OFF:   # Bing Image Creator (owner, 2026-12-12): one browser, one picture at a time
+            log(f"AI stills: Bing Image Creator for {len(left)} scene(s) ...")
+            made = []
+            for n, sc, _ in left:
+                vl.TRACE = ladder[n]["tried"]
+                made.append(vl.bing_make(sc, t / srow[n]["asset"]))
+            left = check_all(made, "bing creator", "bing")
+        for n, sc, real in left:
+            s = srow[n]
+            vl.TRACE = ladder[n]["tried"]
+            if not real.get("people") and _stage(t, p, s, sc, meta):   # a 3D scene made in code (STAGE kit; owner, 2026-12-13)
+                vl.TRACE.append("stage: 3D scene made in code")
+                continue
+            log(f"[{n:02d}] no rung passed -> Flow")
+            flow_n.append(n)
+
     # owner, 2026-12-12: Koda (the Gemini desktop agent, via the claude-exchange repo) is asked for the scenes no free
-    # search could fill - mostly footage of the named people, a few others - and the factory waits for its answers once
+    # search could fill - mostly footage of the named people, a few others - and the factory waits for its answers once.
+    # 2026-12-13 ("speed up"): the scenes NOT sent to Koda go down the AI rungs WHILE Koda works, and only 2 scenes
+    # without people are sent (its clips for those were rejected in every run so far).
     if pending and not p.get("legal") and int(cfg(t).get("koda_wait_min", 8)) > 0:
         import koda_exchange as kx
         people_n = [x for x in pending if x[2].get("people")]
-        others = [x for x in pending if not x[2].get("people")][:int(cfg(t).get("koda_other_max", 4))]
+        others = [x for x in pending if not x[2].get("people")][:int(cfg(t).get("koda_other_max", 2))]
+        asked = people_n + others
         needs = [{"n": n, "query": (r.get("photo") if r.get("people") else r.get("stock")) or r.get("stock") or r["visual"][:80],
-                  "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in people_n + others]
+                  "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in asked]
         vid = time.strftime("%Y%m%d_%H%M%S")
+        t_sent = time.time()
         batch = kx.send(vid, needs, t / "topic_tmp" / "koda")
         if batch:
             (t / "koda_batch.json").write_text(json.dumps(batch, indent=1), encoding="utf-8")
-            got = kx.collect(batch, wait_s=int(cfg(t).get("koda_wait_min", 8)) * 60)
+            asked_n = {n for n, _, _ in asked}
+            ai_batch([x for x in pending if x[0] not in asked_n])
+            fg._save_meta(t, meta)
+            pending = [x for x in pending if x[0] in asked_n]
+            got = kx.collect(batch, wait_s=max(60, int(int(cfg(t).get("koda_wait_min", 8)) * 60 - (time.time() - t_sent))))
             left = []
-            for n, sc, real in pending:
-                if n not in got:
-                    left.append((n, sc, real))
-                    continue
-                path, res = got[n]
-                fr = tmp / "koda_check.jpg"
-                person = (real.get("people") or [""])[0]
-                ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
-                log(f"[{n:02d}] Koda's clip: {why}")
-                if not ok:
-                    left.append((n, sc, real))
-                    continue
-                text = _set_video_tag(t, n, True)
-                text, rows_now = _rows(t)
-                sv = next(r for r in rows_now if r["n"] == n)
-                fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]},
-                               Path(path).read_bytes(), "stock")
-                meta[sv["asset"]]["credit"] = kx.credit(res)
-                meta[sv["asset"]]["via"] = "koda"
-                credits.append(kx.credit(res))
+            with vl.vision_session("Koda clips"):
+                for n, sc, real in pending:
+                    if n not in got:
+                        left.append((n, sc, real))
+                        continue
+                    path, res = got[n]
+                    fr = tmp / "koda_check.jpg"
+                    person = (real.get("people") or [""])[0]
+                    vl.TRACE = ladder[n]["tried"]
+                    if person:
+                        ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
+                    else:
+                        dur = vl.clip_duration(path)
+                        ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
+                    log(f"[{n:02d}] Koda's clip: {why}")
+                    if not ok:
+                        left.append((n, sc, real))
+                        continue
+                    text = _set_video_tag(t, n, True)
+                    text, rows_now = _rows(t)
+                    sv = next(r for r in rows_now if r["n"] == n)
+                    fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]},
+                                   Path(path).read_bytes(), "stock")
+                    meta[sv["asset"]]["credit"] = kx.credit(res)
+                    meta[sv["asset"]]["via"] = "koda"
+                    credits.append(kx.credit(res))
             pending = left
             fg._save_meta(t, meta)
 
-    for n, sc, real in pending:   # the AI rungs: Cloudflare, Bing Image Creator, then Flow
-        text, rows_now = _rows(t)
-        s = next(r for r in rows_now if r["n"] == n)
-        vl.TRACE = ladder[n]["tried"]
-        if vl.cloud_still(sc, t / s["asset"], acct):
-            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "cloudflare", "ts": now()}
-            continue
-        if vl.bing_still(sc, t / s["asset"]):   # Bing Image Creator (owner, 2026-12-12)
-            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "bing", "ts": now()}
-            continue
-        if not real.get("people") and _stage(t, p, s, sc, meta):   # a 3D scene made in code (STAGE kit; owner, 2026-12-13)
-            vl.TRACE.append("stage: 3D scene made in code")
-            continue
-        log(f"[{n:02d}] no rung passed -> Flow")
-        flow_n.append(n)
+    ai_batch(pending)
     fg._save_meta(t, meta)
 
     made_video = 0
