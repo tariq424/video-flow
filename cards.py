@@ -42,10 +42,23 @@ def _wrap(d, text, font, width):
 
 def _lift(im, floor=60):
     """owner 2026-12-14 (a card is NEVER black): a dark picture blended toward the card's shade came out near black (mean luma
-    15-25); lift it until its mean luma is at least `floor`."""
+    15-25); lift it until its mean luma is at least `floor`. Review VF-007: a gain cannot lift black (0 x anything = 0)
+    and is capped, so a blank frame becomes the lit gradient, and whatever is still short of the floor after the gain
+    is raised by an even offset - the floor holds for every input, measured on the final background."""
     from PIL import ImageEnhance, ImageStat
-    m = ImageStat.Stat(im.convert("L")).mean[0]
-    return ImageEnhance.Brightness(im).enhance(min(6.0, floor / max(m, 1.0))) if m < floor else im
+    mean = lambda x: ImageStat.Stat(x.convert("L")).mean[0]
+    m = mean(im)
+    if m < 8:   # (nearly) black: nothing in it worth keeping
+        im = _lit_gradient()
+        m = mean(im)
+    if m < floor:
+        im = ImageEnhance.Brightness(im).enhance(min(6.0, floor / max(m, 1.0)))
+    for _ in range(4):   # an even lift for what the gain could not reach (a pixel at 255 cannot rise, so re-measure)
+        short = floor - mean(im)
+        if short <= 0:
+            break
+        im = im.point(lambda v, d=int(short) + 1: min(255, v + d))
+    return im
 
 
 def _bg(still):
@@ -53,7 +66,7 @@ def _bg(still):
         im = Image.open(still).convert("RGB").resize((W, H))
         im = im.filter(ImageFilter.GaussianBlur(18))
         return _lift(Image.blend(im, Image.new("RGB", (W, H), (8, 10, 14)), 0.55))
-    return _lit_gradient()   # owner 2026-12-14: a card is NEVER black
+    return _lift(_lit_gradient())   # owner 2026-12-14: a card is NEVER black
 
 
 def _lit_gradient(seed=None):

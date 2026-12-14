@@ -307,16 +307,27 @@ def scene_clip(shot, narration, duration, out_mp4, work, title="", ask=None, sam
         page = ["--page", "atlas/player.html", "--w", "1920", "--h", "1080", "--style", slug]
         import contextlib
         import interlock
-        busy = interlock.gpu_busy()   # owner 2026-12-14: never wait for a busy GPU when the CPU can draw it
-        if busy:
-            log(f"    stage: the GPU is busy ({interlock.describe(busy)}) - drawn on the CPU instead")
+        # owner 2026-12-14: never wait for a busy GPU when the CPU can draw it. Review VF-002: the choice is made by
+        # TAKING the lock without waiting (not a probe followed by a separate, blocking take).
+        lk = interlock.Lock("gpu")
+        on_gpu = lk.acquire("video-factory: STAGE scene " + out_mp4.stem, wait=False)
+        if not on_gpu:
+            log(f"    stage: the GPU is busy ({interlock.describe(interlock.holder('gpu'))}) - drawn on the CPU instead")
             page = ["--page", "atlas/player.html", "--w", "1280", "--h", "720", "--style", slug, "--cpu"]   # 720p: ~2x faster
             samples = min(samples, 2)
             timeout = max(timeout, int(duration * 90) + 240)
-        with (contextlib.nullcontext() if busy else interlock.gpu("STAGE scene " + out_mp4.stem)):
+
+        @contextlib.contextmanager
+        def held():
+            try:
+                yield
+            finally:
+                lk.release()
+
+        with (held() if on_gpu else contextlib.nullcontext()):
             sd = wd / f"{slug}_stills"   # two stills (mid, end) must draw something before the full render is spent
             r = subprocess.run([node, "tools/render.mjs", *page, "--stills", f"{duration * 0.5:.2f},{duration - 0.3:.2f}",
-                                "--out", str(sd)], cwd=str(KIT), capture_output=True, text=True, timeout=180)
+                                "--out", str(sd)], cwd=str(KIT), capture_output=True, text=True, timeout=180 if on_gpu else 360)
             stills = sorted(sd.glob("*.jpg")) if sd.exists() else []
             if r.returncode != 0 or len(stills) < 2:
                 raise RuntimeError("stills failed: " + " ".join(((r.stdout or "") + (r.stderr or "")).split()[-30:])[:240])

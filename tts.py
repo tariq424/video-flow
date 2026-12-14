@@ -78,13 +78,17 @@ def lines_sha1(lines):
 
 
 def up_to_date(lines, out_mp3, voice=None):
-    """out_mp3 was already voiced from exactly these lines with this voice -> True."""
+    """out_mp3 was already voiced from exactly these lines with this voice, and its sidecar matches its bytes -> True.
+    The one test of "is this narration current" - file times are never trusted for it."""
     try:
         m = json.load(open(str(out_mp3) + ".meta.json", encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return (os.path.isfile(out_mp3) and m.get("lines_sha1") == lines_sha1(lines)
-            and m.get("voice") == (voice or DEFAULT_VOICE))
+    if not (os.path.isfile(out_mp3) and m.get("lines_sha1") == lines_sha1(lines)
+            and m.get("voice") == (voice or DEFAULT_VOICE)):
+        return False
+    with open(out_mp3, "rb") as f:   # the sidecar really describes this file (review VF-006)
+        return hashlib.sha1(f.read()).hexdigest() == m.get("sha1")
 
 
 def synth(lines, out_mp3, voice=None):

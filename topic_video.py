@@ -867,29 +867,54 @@ def _tiles(page):
     }).filter(x => x.key)""")
 
 
-def _approve_once(page, allowed):
-    """A credit quote for the batch's Veo clips: plain 'Approve' once (never 'Always approve')."""
+def quote_ok(text, max_credits=0):
+    """A Flow approval quote -> (ok, why). Owner policy (review VF-001, 2026-12-14): the factory never spends credits on
+    its own - it approves only a quote it can READ as costing at most `max_credits` (0 by default). An unreadable quote,
+    or one with any positive number of credits, is declined; the scene then becomes a still."""
+    t = " ".join(str(text or "").split())
+    if not t:
+        return False, "no quote text could be read"
+    if re.search(r"\b(free|no credits?|0 credits?)\b", t, re.I) and not re.search(r"\b[1-9][\d,]*\s*credits?\b", t, re.I):
+        return True, "costs no credits"
+    nums = [int(x.replace(",", "")) for x in re.findall(r"(\d[\d,]*)\s*credits?\b", t, re.I)]
+    if not nums:
+        return False, "the quote shows no credit amount"
+    if max(nums) <= max_credits:
+        return True, f"{max(nums)} credit(s), within the allowed {max_credits}"
+    return False, f"it costs {max(nums)} credit(s) (allowed: {max_credits})"
+
+
+def _approve_once(page, allowed, max_credits=0):
+    """A credit quote for the batch's Veo clips: plain 'Approve' once (never 'Always approve') - and only when the
+    quote is read and costs nothing (quote_ok). -> True once the quote was handled (approved or declined)."""
     if not allowed:
         return False
     for b in page.get_by_role("button", name=re.compile(r"^approve$", re.I)).all():
         try:
-            if b.is_visible():
+            if not b.is_visible():
+                continue
+            text = b.evaluate("el => { let e = el; for (let i = 0; i < 8 && e; i++) { if (/credit/i.test(e.innerText || ''))"
+                              " return e.innerText; e = e.parentElement; } return ''; }")
+            ok, why = quote_ok(text, max_credits)
+            if ok:
                 b.click()
-                log("  Flow asked to approve the Veo clips - approved once")
-                return True
+                log(f"  Flow asked to approve the Veo clips - approved once ({why})")
+            else:
+                log(f"  Flow asked to approve the Veo clips - NOT approved: {why}; those scenes become stills")
+            return True
         except Exception:
             continue
     return False
 
 
-def _wait_for(page, before_keys, expected, minutes, sent_text, video_ok):
+def _wait_for(page, before_keys, expected, minutes, sent_text, video_ok, max_credits=0):
     """Poll until `expected` new tiles have media and the count holds steady, or time runs out."""
     t0, last, steady, approved = time.time(), -1, 0, False
     while time.time() - t0 < minutes * 60:
         page.wait_for_timeout(20000)
         fa._session_refusal(page, sent_text)            # raises AutomationFlagged on a rate/unusual-activity notice
         if not approved:
-            approved = _approve_once(page, video_ok)
+            approved = _approve_once(page, video_ok, max_credits)
         new = [t for t in _tiles(page) if t["key"] not in before_keys]
         steady = steady + 1 if len(new) == last else 0
         last = len(new)
@@ -1050,7 +1075,8 @@ def run_flow(t, p, rows, meta):
             before = {x["key"] for x in _tiles(page)}
             log(f"Flow scene message {k} of {len(chunks)}: {len(chunk)} scene(s), {expect} item(s)")
             _send(page, msg)
-            got = _wait_for(page, before, expect, c["wait_minutes_per_message"], msg, video_ok and has_video)
+            got = _wait_for(page, before, expect, c["wait_minutes_per_message"], msg, video_ok and has_video,
+                            int(c.get("veo_max_credits", 0)))
             log(f"Flow scene message {k}: {len(got)} of {expect} item(s) made")
         new = [x for x in _tiles(page) if x["key"] not in baseline]
         return _collect(t, todo, new, ctx, page, meta)
@@ -1109,8 +1135,9 @@ def _early_tts(t):
     script, mp3 = t / "narration_script.txt", t / "narration.mp3"
     if not script.is_file():
         return None
-    if mp3.is_file() and Path(str(mp3) + ".meta.json").is_file() and mp3.stat().st_mtime >= script.stat().st_mtime:
-        return None   # already voiced for this script; the build keeps it too
+    import tts
+    if tts.up_to_date(script.read_text(encoding="utf-8").splitlines(), str(mp3)):
+        return None   # voiced from exactly these lines with the same voice (review VF-006: text AND voice, not file times)
 
     def run():
         t0 = time.time()
@@ -1138,7 +1165,7 @@ def _ahead(t, p, empty, used, daily, acct, busy):
       - named people: Koda is asked at once (its answers take minutes);
       - the rest: a Cloudflare still is made ahead (and a Bing still too while the GPU is busy - there is time).
     Pictures made ahead are still checked like any other, in their turn. -> {"thread", "dir", "trail", "koda"}."""
-    out = {"thread": None, "dir": t / "topic_tmp" / "premade", "trail": {}, "koda": None}
+    out = {"thread": None, "dir": t / "topic_tmp" / "premade", "trail": {}, "koda": None, "closed": False}
     if not empty:
         return out
     c = cfg(t)
@@ -1162,8 +1189,12 @@ def _ahead(t, p, empty, used, daily, acct, busy):
         n, sc = it
         buf = out["trail"].setdefault(n, [])
         vl._TL.buf = buf
+        part = d / f"scene_{n:02d}_cf.part.jpg"   # staged; only a whole picture gets its final name (VF-003)
         try:
-            return vl.cloud_make(sc, d / f"scene_{n:02d}_cf.jpg", acct)
+            if vl.cloud_make(sc, part, acct) and not out["closed"]:
+                os.replace(part, d / f"scene_{n:02d}_cf.jpg")
+                return True
+            return False
         except Exception as e:
             vl.log(f"    cloudflare (made ahead): {str(e)[:100]}")
             return False
@@ -1175,9 +1206,13 @@ def _ahead(t, p, empty, used, daily, acct, busy):
             vl._parallel(one, items, workers=4, budget=600)
         if busy and not vl.BING_OFF:
             for n, sc in items:
+                if out["closed"]:   # the run stopped waiting for these: leave Bing's browser to it
+                    break
                 vl._TL.buf = out["trail"].setdefault(n, [])
+                part = d / f"scene_{n:02d}_bing.part.jpg"
                 try:
-                    vl.bing_make(sc, d / f"scene_{n:02d}_bing.jpg")
+                    if vl.bing_make(sc, part) and not out["closed"]:
+                        os.replace(part, d / f"scene_{n:02d}_bing.jpg")
                 finally:
                     vl._TL.buf = None
         made = sum(1 for _ in d.glob("scene_*.jpg"))
@@ -1200,6 +1235,7 @@ def cmd_visuals(target):
     tmp = t / "topic_tmp"
     tmp.mkdir(exist_ok=True)
     used, daily = veo_today(t)
+    vl.HD_LATER = True   # a stock winner's HD file is fetched after the checks, with no GPU held (VF-002)
     log(f"visuals: {len(rows)} scenes; Veo today {used} of {daily}")
     _early_tts(t)   # owner 2026-12-14: the voice-over needs no GPU and no picture - it runs beside everything below
     pending = []  # scenes no real picture fitted: Koda, then the AI rungs
@@ -1258,110 +1294,120 @@ def cmd_visuals(target):
     new_gpu = lambda: vl.vision_session("picture checks") if not p.get("legal") else contextlib.nullcontext()
     gpu = new_gpu()
     gpu.__enter__()
-    for s in rows:
-        n, i = s["n"], s["n"] - 1
-        vl.TRACE = []                 # a fresh list per beat; visual_ladder.log appends to the current one
-        ladder[n] = {"tried": vl.TRACE}
-        sc, real = shot_of(s)
-        vl.replay(real)
-        if s["mode"] == "explainer":   # [STYLE:<name>]: a 3D explainer made in code - no picture search, no Flow
-            import explainer as ex
-            if ex.have(t, meta, s):
-                log(f"[{n:02d}] already has its {s.get('style')} explainer")
+    # review VF-002 (2026-12-14): the shots that need no look go first (already made, the owner's clips, recurring
+    # characters for Flow), explainers (they take the GPU themselves) last - so a busy GPU holds up only the checks.
+    # The session takes the GPU lazily, at its first real look (visual_ladder.vision_session).
+    def no_look(s):
+        return _have(meta, t, s) or s["n"] in own or bool(_refs_of(p, s["n"] - 1))
+    walk = sorted(rows, key=lambda s: 0 if no_look(s) else 2 if s["mode"] == "explainer" else 1)
+    try:
+        for s in walk:
+            n, i = s["n"], s["n"] - 1
+            vl.TRACE = []                 # a fresh list per beat; visual_ladder.log appends to the current one
+            ladder[n] = {"tried": vl.TRACE}
+            sc, real = shot_of(s)
+            vl.replay(real)
+            if s["mode"] == "explainer":   # [STYLE:<name>]: a 3D explainer made in code - no picture search, no Flow
+                import explainer as ex
+                if ex.have(t, meta, s):
+                    log(f"[{n:02d}] already has its {s.get('style')} explainer")
+                    continue
+                gpu.__exit__(None, None, None)   # the explainer render takes the GPU lock itself
+                try:
+                    ex.prepare(t, s, p.get("title", ""), meta, log=log)   # the beat's "fired" source shows as "explainer"
+                    fg._save_meta(t, meta)
+                    continue
+                except Exception as e:
+                    log(f"[{n:02d}] explainer failed ({str(e)[:140]}) - the scene gets a photo instead")
+                    text = _drop_style_tag(t, n)
+                    text, rows_now = _rows(t)
+                    s = next(r for r in rows_now if r["n"] == n)
+                finally:
+                    gpu = new_gpu()
+                    gpu.__enter__()
+            if _have(meta, t, s):
+                log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
                 continue
-            gpu.__exit__(None, None, None)   # the explainer render takes the GPU lock itself
-            try:
-                ex.prepare(t, s, p.get("title", ""), meta, log=log)   # the beat's "fired" source shows as "explainer"
-                fg._save_meta(t, meta)
+            if n in own:   # the owner's own footage
+                o = own[n]
+                try:
+                    oc.cut(o["file"], o["start"], o["len"], t / f"scene_{n:02d}.mp4")
+                    if s["mode"] != "video":
+                        text = _set_video_tag(t, n, True)
+                    text, rows_now = _rows(t)
+                    sv = next(r for r in rows_now if r["n"] == n)
+                    data = (t / f"scene_{n:02d}.mp4").read_bytes()
+                    if fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "own clip"):
+                        meta[sv["asset"]]["clip"] = {"clip": o["clip"], "start": o["start"], "len": o["len"]}
+                        vl.TRACE.append(f"own clip {o['clip']}: {o['start']:.1f}-{o['start'] + o['len']:.1f} s")
+                        continue
+                except Exception as e:
+                    log(f"[{n:02d}] your clip {o['clip']} could not be cut ({str(e)[:120]}) - the usual sources instead")
+            if p.get("legal") and lm.take(t, n, dict(s, shot=real.get("visual")), meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
+                continue   # a licence-checked public-domain / CC archive clip or photo
+            if _refs_of(p, i):
+                log(f"[{n:02d}] recurring character/place -> Flow")
+                flow_n.append(n)
                 continue
-            except Exception as e:
-                log(f"[{n:02d}] explainer failed ({str(e)[:140]}) - the scene gets a photo instead")
-                text = _drop_style_tag(t, n)
-                text, rows_now = _rows(t)
-                s = next(r for r in rows_now if r["n"] == n)
-            finally:
-                gpu = new_gpu()
-                gpu.__enter__()
-        if _have(meta, t, s):
-            log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
-            continue
-        if n in own:   # the owner's own footage
-            o = own[n]
-            try:
-                oc.cut(o["file"], o["start"], o["len"], t / f"scene_{n:02d}.mp4")
+            log(f"[{n:02d}] {s['narration'][:70]}...")
+            if real.get("people") and not p.get("legal"):   # a real, named person: a free photo of THEM first (owner, 2026-12-12)
+                cand = t / f"scene_{n:02d}_person.jpg"
+                c = vl.person_photo(real, cand)
+                if c and cand.is_file():
+                    if s["mode"] == "video":
+                        text = _set_video_tag(t, n, False)
+                        text, rows_now = _rows(t)
+                        s = next(r for r in rows_now if r["n"] == n)
+                    os.replace(cand, t / s["asset"])
+                    meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "person photo", "ts": now(), "credit": c["credit"]}
+                    credits.append(c["credit"])
+                    continue
+            photo_tried = False
+            if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
+                photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
+                cand = t / f"scene_{n:02d}_archive_photo.jpg"
+                c = vl.real_photo(real, cand, ask)
+                if c and cand.is_file():
+                    if s["mode"] == "video":
+                        text = _set_video_tag(t, n, False)
+                        text, rows_now = _rows(t)
+                        s = next(r for r in rows_now if r["n"] == n)
+                    os.replace(cand, t / s["asset"])
+                    meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
+                    credits.append(c["credit"])
+                    continue
+                if cand.is_file(): cand.unlink()
+            c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
+            if c:
                 if s["mode"] != "video":
                     text = _set_video_tag(t, n, True)
                 text, rows_now = _rows(t)
                 sv = next(r for r in rows_now if r["n"] == n)
                 data = (t / f"scene_{n:02d}.mp4").read_bytes()
-                if fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "own clip"):
-                    meta[sv["asset"]]["clip"] = {"clip": o["clip"], "start": o["start"], "len": o["len"]}
-                    vl.TRACE.append(f"own clip {o['clip']}: {o['start']:.1f}-{o['start'] + o['len']:.1f} s")
-                    continue
-            except Exception as e:
-                log(f"[{n:02d}] your clip {o['clip']} could not be cut ({str(e)[:120]}) - the usual sources instead")
-        if p.get("legal") and lm.take(t, n, dict(s, shot=real.get("visual")), meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
-            continue   # a licence-checked public-domain / CC archive clip or photo
-        if _refs_of(p, i):
-            log(f"[{n:02d}] recurring character/place -> Flow")
-            flow_n.append(n)
-            continue
-        log(f"[{n:02d}] {s['narration'][:70]}...")
-        if real.get("people") and not p.get("legal"):   # a real, named person: a free photo of THEM first (owner, 2026-12-12)
-            cand = t / f"scene_{n:02d}_person.jpg"
-            c = vl.person_photo(real, cand)
-            if c and cand.is_file():
-                if s["mode"] == "video":
-                    text = _set_video_tag(t, n, False)
-                    text, rows_now = _rows(t)
-                    s = next(r for r in rows_now if r["n"] == n)
-                os.replace(cand, t / s["asset"])
-                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "person photo", "ts": now(), "credit": c["credit"]}
+                fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "stock")
+                meta[sv["asset"]]["credit"] = c["credit"]   # kept with the scene: a later rebuild still credits it
                 credits.append(c["credit"])
                 continue
-        photo_tried = False
-        if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
-            photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
-            cand = t / f"scene_{n:02d}_archive_photo.jpg"
-            c = vl.real_photo(real, cand, ask)
-            if c and cand.is_file():
-                if s["mode"] == "video":
-                    text = _set_video_tag(t, n, False)
-                    text, rows_now = _rows(t)
-                    s = next(r for r in rows_now if r["n"] == n)
-                os.replace(cand, t / s["asset"])
+            if s["mode"] == "video" and used < daily:
+                log(f"[{n:02d}] no stock footage -> Veo clip in Flow")
+                flow_n.append(n)
+                continue
+            if s["mode"] == "video":
+                text = _set_video_tag(t, n, False)
+                text, rows_now = _rows(t)
+                s = next(r for r in rows_now if r["n"] == n)
+            c = None if photo_tried else vl.real_photo(real, t / s["asset"], ask)
+            if c:
                 meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
                 credits.append(c["credit"])
                 continue
-            if cand.is_file(): cand.unlink()
-        c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
-        if c:
-            if s["mode"] != "video":
-                text = _set_video_tag(t, n, True)
-            text, rows_now = _rows(t)
-            sv = next(r for r in rows_now if r["n"] == n)
-            data = (t / f"scene_{n:02d}.mp4").read_bytes()
-            fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "stock")
-            meta[sv["asset"]]["credit"] = c["credit"]   # kept with the scene: a later rebuild still credits it
-            credits.append(c["credit"])
-            continue
-        if s["mode"] == "video" and used < daily:
-            log(f"[{n:02d}] no stock footage -> Veo clip in Flow")
-            flow_n.append(n)
-            continue
-        if s["mode"] == "video":
-            text = _set_video_tag(t, n, False)
-            text, rows_now = _rows(t)
-            s = next(r for r in rows_now if r["n"] == n)
-        c = None if photo_tried else vl.real_photo(real, t / s["asset"], ask)
-        if c:
-            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
-            credits.append(c["credit"])
-            continue
-        pending.append((n, sc, real))   # no real picture yet: Koda next, then the AI rungs
-    gpu.__exit__(None, None, None)
+            pending.append((n, sc, real))   # no real picture yet: Koda next, then the AI rungs
+    finally:
+        gpu.__exit__(None, None, None)   # unloads the model and frees the GPU, also on an error (VF-R02)
+    hd_th = threading.Thread(target=vl.hd_fetch, name="hd-fetch", daemon=True)   # stock winners' HD files, no GPU
+    hd_th.start()
+    vl.clear_prefetch()   # a prefetch finishing late is dropped, not stored (VF-003)
     shutil.rmtree(tmp / "pre", ignore_errors=True)
-    vl.PRE.clear()
     fg._save_meta(t, meta)
 
     def ai_batch(items):
@@ -1376,6 +1422,7 @@ def cmd_visuals(target):
         if th and th.is_alive():
             log("AI stills: waiting for the ones made ahead ...")
             th.join(900)
+            ahead["closed"] = th.is_alive()   # still busy: nothing it makes from now on is used (VF-003)
 
         def premade(n, kind):
             """A still made ahead for shot n (once) -> True when it was put in place."""
@@ -1387,18 +1434,33 @@ def cmd_visuals(target):
             os.replace(f, t / srow[n]["asset"])
             return True
 
+        stage = tmp / "ai_stage"
+        stage.mkdir(exist_ok=True)
+
         def cf_make(it, k=1):
+            """One Cloudflare still on its OWN staging path -> that path, or None. A task slower than the budget may
+            still finish later; its file is never promoted, so it cannot replace a picture already checked (VF-003)."""
             n = it[0]
             if k == 0 and premade(n, "cf"):
-                return True
+                return t / srow[n]["asset"]
             vl._TL.buf = ladder[n]["tried"]
+            part = stage / f"scene_{n:02d}_try{k}_{os.urandom(4).hex()}.jpg"
             try:
-                return vl.cloud_make(it[1], t / srow[n]["asset"], acct)
+                return part if vl.cloud_make(it[1], part, acct) else None
             except Exception as e:
                 vl.log(f"    cloudflare: {str(e)[:100]}")
-                return False
+                return None
             finally:
                 vl._TL.buf = None
+
+        def promote(it, path):
+            """The coordinator alone puts a staged picture in place -> True when it did."""
+            if not path:
+                return False
+            dest = t / srow[it[0]]["asset"]
+            if Path(path) != dest:
+                os.replace(path, dest)
+            return True
 
         def check_all(made, label, source):
             nxt = []
@@ -1418,10 +1480,12 @@ def cmd_visuals(target):
             if not left or vl.CF_EXHAUSTED:
                 break
             log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
-            left = check_all(vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=300),
-                             f"cloudflare (try {k + 1})", "cloudflare")
+            res = vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=300)
+            left = check_all([promote(it, r) for it, r in zip(left, res)], f"cloudflare (try {k + 1})", "cloudflare")
         if left and not vl.BING_OFF:   # Bing Image Creator (owner, 2026-12-12): one browser, one picture at a time
             log(f"AI stills: Bing Image Creator for {len(left)} scene(s) ...")
+            if th and th.is_alive():
+                th.join()   # it stops after its current picture (closed): one browser, one picture at a time
             made = []
             for n, sc, _ in left:
                 vl.TRACE = ladder[n]["tried"]
@@ -1560,6 +1624,7 @@ def cmd_visuals(target):
             except Exception as e:
                 log(f"[{s['n']:02d}] stand-in failed: {str(e)[:100]}")
     fg._save_meta(t, meta)
+    hd_th.join(900)
     rows = write_storyboard(text, t)
     for s in rows:   # which rung fired for each beat (Flow and the stand-in included)
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
@@ -1573,6 +1638,19 @@ def cmd_visuals(target):
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
         by_src[src] = by_src.get(src, 0) + 1
     log(f"visuals by source: {by_src}; Veo clips made: {made_video} (today {veo_today(t)[0]} of {daily})")
+    # review VF-R03 (2026-12-14): a picture no judge passed is never silently "done" - the unchecked stand-in, and a
+    # STAGE scene (it is checked for drawing something, not for showing the right thing), are listed for review
+    unchecked = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit"}
+    review = [{"scene": s["n"], "source": (meta.get(s["asset"]) or {}).get("source"),
+               "why": unchecked[(meta.get(s["asset"]) or {}).get("source")]}
+              for s in rows if (meta.get(s["asset"]) or {}).get("source") in unchecked]
+    (t / "review_needed.json").write_text(json.dumps(review, indent=1), encoding="utf-8")
+    for r in review:
+        ladder.setdefault(r["scene"], {"tried": []})["review"] = r["why"]
+    if review:
+        (t / "ladder.json").write_text(json.dumps({str(k): v for k, v in sorted(ladder.items())}, indent=1), encoding="utf-8")
+        log(f"REVIEW NEEDED: {len(review)} scene(s) have a picture no judge passed: "
+            + ", ".join(f"{r['scene']:02d} ({r['source']})" for r in review))
     missing = [s["asset"] for s in rows if not _have(meta, t, s)]
     if missing:
         raise SystemExit(f"{len(missing)} scene(s) still have no picture: {missing}")
