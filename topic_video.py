@@ -35,6 +35,7 @@ import flow_automation as fa      # noqa: E402
 import flow_generate as fg        # noqa: E402
 import visual_ladder as vl        # noqa: E402
 import legal_mode as lm           # noqa: E402
+import own_clips as oc            # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
@@ -184,7 +185,7 @@ def explainer_rule(explainer, c):
             .replace("{choices}", " or ".join(f'"{k}"' for k in names)).replace("{hints}", hints))
 
 
-def plan(topic, minutes, target, explainer="off", legal=False):
+def plan(topic, minutes, target, explainer="off", legal=False, footage=""):
     c = cfg(target)
     words = int(round(float(minutes) * c["words_per_minute"]))
     w_lo, w_hi = c["scene_words"]
@@ -195,6 +196,8 @@ def plan(topic, minutes, target, explainer="off", legal=False):
              .replace("{n_min}", str(max(3, int(n_scenes * 0.85)))).replace("{n_max}", str(int(n_scenes * 1.15) + 1))
              .replace("{w_lo}", str(w_lo)).replace("{w_hi}", str(w_hi)).replace("{words}", str(words)))
     ask_text = f"TOPIC (from the owner):\n{topic}\n\nRESEARCH NOTES:\n{notes}\n\nTarget length: {minutes} minutes."
+    if footage:   # the owner's own clips (own_clips.py): scenes are written around what they filmed
+        ask_text += "\n\n" + footage
     claims = []
     if legal:   # the owner's DeepSeek prompt set, PROMPTS 1-2: a brief with licence tags, then the script built on it
         claims = lm.brief(topic, notes, ask, _json_of)
@@ -571,7 +574,7 @@ def write_storyboard(text, target):
     return rows
 
 
-def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", legal=False):
+def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", legal=False, clips=None):
     topic = Path(topic_file).read_text(encoding="utf-8").strip()
     if not topic:
         raise SystemExit("empty topic")
@@ -581,7 +584,14 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
     log(f"3D explainer scenes: {explainer}" + ("" if explainer == "off" else f" (at most {cfg(target)['max_explainers']})"))
     if legal:
         log("Legal-sourced: research brief with licence tags; public-domain / CC archive media gathered before any picture")
-    p = apply_people(split_shots(polish(plan(topic, minutes, target, explainer, legal)), cfg(target)["words_per_minute"]))
+    footage = ""
+    if clips:   # owner, 2026-12-13: their own footage - looked at now, so the script is written around it
+        log(f"your clips: looking at them ({clips})")
+        oc.describe(clips)
+        footage = oc.brief(clips)
+    p = apply_people(split_shots(polish(plan(topic, minutes, target, explainer, legal, footage)), cfg(target)["words_per_minute"]))
+    if clips:
+        p["own_clips"] = str(Path(clips).resolve())
     text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
     p["veo_scenes"] = [i + 1 for i in video]
     p["explainer"] = explainer
@@ -979,6 +989,18 @@ def cmd_visuals(target):
                 vl.claim(c)
     if vl.ERA:
         log(f"visuals: pictures must look like {vl.ERA}")
+    own = {}   # the owner's own clips (own_clips.py): the shots they cover take them before any search
+    if p.get("own_clips") and Path(p["own_clips"]).is_dir():
+        shots = []
+        for s in rows:
+            if s["mode"] == "explainer" or _refs_of(p, s["n"] - 1):
+                continue
+            sc = p["scenes"][s["n"] - 1] if s["n"] - 1 < len(p["scenes"]) else {}
+            shots.append({"n": s["n"], "narration": s["narration"], "visual": sc.get("shot") or s["prompt"]})
+        try:
+            own = oc.match(p["own_clips"], shots, ask, int(cfg(t)["words_per_minute"]))
+        except Exception as e:
+            log(f"own clips: could not be matched ({str(e)[:140]}) - the usual sources fill every shot")
     for s in rows:
         n, i = s["n"], s["n"] - 1
         vl.TRACE = []                 # a fresh list per beat; visual_ladder.log appends to the current one
@@ -1003,6 +1025,21 @@ def cmd_visuals(target):
         if _have(meta, t, s):
             log(f"[{n:02d}] already has its picture ({(meta.get(s['asset']) or {}).get('source')})")
             continue
+        if n in own:   # the owner's own footage
+            o = own[n]
+            try:
+                oc.cut(o["file"], o["start"], o["len"], t / f"scene_{n:02d}.mp4")
+                if s["mode"] != "video":
+                    text = _set_video_tag(t, n, True)
+                text, rows_now = _rows(t)
+                sv = next(r for r in rows_now if r["n"] == n)
+                data = (t / f"scene_{n:02d}.mp4").read_bytes()
+                if fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "own clip"):
+                    meta[sv["asset"]]["clip"] = {"clip": o["clip"], "start": o["start"], "len": o["len"]}
+                    vl.TRACE.append(f"own clip {o['clip']}: {o['start']:.1f}-{o['start'] + o['len']:.1f} s")
+                    continue
+            except Exception as e:
+                log(f"[{n:02d}] your clip {o['clip']} could not be cut ({str(e)[:120]}) - the usual sources instead")
         if p.get("legal") and lm.take(t, n, dict(s, shot=real.get("visual")), meta, fg._save_asset, _set_video_tag, lambda t_: _rows(t_)[1]):
             continue   # a licence-checked public-domain / CC archive clip or photo
         if _refs_of(p, i):
@@ -1191,13 +1228,18 @@ def main():
     no_video = "--no-video" in a
     legal = "--legal" in a
     a = [x for x in a if x not in ("--no-video", "--legal")]
+    clips = None
+    if "--clips" in a:   # a folder made by own_clips.make_set (the topic page's "Your clips")
+        i = a.index("--clips")
+        clips = a[i + 1]
+        del a[i:i + 2]
     explainer = "off"
     if "--explainer" in a:   # off | auto | paper-popup | glass-and-light
         i = a.index("--explainer")
         explainer = a[i + 1]
         del a[i:i + 2]
     if a[:1] == ["plan"] and len(a) >= 3:
-        cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer, legal=legal)
+        cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer, legal=legal, clips=clips)
     elif a[:1] == ["visuals"]:
         cmd_visuals(target)
     else:
