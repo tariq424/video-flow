@@ -172,7 +172,12 @@ def _yes(v):
     return str(v).strip().lower() in ("true", "yes", "1")
 
 
-_VS = {"depth": 0}   # > 0 while a vision session holds the GPU lock with the model loaded
+class _VSState(threading.local):
+    depth = 0       # > 0 inside a vision session of THIS thread
+    lock = None     # the GPU interlock context, entered at the session's first real look (lazy)
+
+
+_VS = _VSState()   # review VF-R01 (2026-12-14): per thread - another thread's session never counts as this one's
 
 
 def _unload_vision():
@@ -184,28 +189,42 @@ def _unload_vision():
 
 @contextlib.contextmanager
 def vision_session(desc):
-    """Several looks in a row with the vision model kept loaded (a cold load is ~15 s, a warm look ~2 s). The shared GPU
-    lock (Video Studio's) is held for the session and the model is unloaded before it is released. Nests."""
-    if _VS["depth"]:
-        _VS["depth"] += 1
+    """Several looks in a row with the vision model kept loaded (a cold load is ~15 s, a warm look ~2 s). Nests.
+    Review VF-002 (2026-12-14): the shared GPU lock (Video Studio's) is NOT taken on entry - only at the session's first
+    real look - so a session whose shots are already made, cut from the owner's clips or routed to Flow never waits for
+    a busy GPU. Once taken it is held until the session ends; the model is unloaded before it is released, also when
+    the session ends by an exception (VF-R02)."""
+    if _VS.depth:
+        _VS.depth += 1
         try:
             yield
         finally:
-            _VS["depth"] -= 1
+            _VS.depth -= 1
         return
-    import interlock
-    with interlock.gpu("vision checks (%s)" % desc, log=log, after=_unload_vision):
-        _VS["depth"] = 1
-        try:
-            yield
-        finally:
-            _VS["depth"] = 0
+    _VS.depth, _VS.lock = 1, None
+    _VS.desc = desc
+    try:
+        yield
+    finally:
+        lk, _VS.lock, _VS.depth = _VS.lock, None, 0
+        if lk is not None:
+            lk.__exit__(None, None, None)   # runs _unload_vision, then releases the lock
+
+
+def _session_gpu():
+    """Inside a session: take the GPU lock now, at the first look that needs it (waits if someone else has it)."""
+    if _VS.lock is None:
+        import interlock
+        lk = interlock.gpu("vision checks (%s)" % getattr(_VS, "desc", "pictures"), log=log, after=_unload_vision)
+        lk.__enter__()
+        _VS.lock = lk
 
 
 def _look(b64, prompt, name):
     body = {"model": VISION_MODEL, "stream": False, "messages": [{"role": "user", "content": prompt, "images": [b64]}],
             "options": {"temperature": 0.1, "num_predict": 200}}
-    if _VS["depth"]:   # inside a session: the lock is held and the model stays loaded until the session ends
+    if _VS.depth:   # inside a session: the lock is held and the model stays loaded until the session ends
+        _session_gpu()
         return requests.post(OLLAMA + "/api/chat", timeout=240, json=dict(body, keep_alive="5m"))
     # GPU interlock (owner, 2026-11-23): outside a session the shared GPU lock is held only for this one look, and
     # keep_alive 0 makes Ollama unload the model as soon as it answers - the VRAM is free again when the lock is.
@@ -512,8 +531,13 @@ def _skey(scene):
     return hashlib.sha1((str(scene.get("visual", "")) + "|" + str(scene.get("narration", ""))).encode("utf-8")).hexdigest()[:16]
 
 
+LATE = []   # futures still running after their _parallel budget (review VF-003): never trusted, only counted
+
+
 def _parallel(fn, items, workers=4, budget=120):
-    """fn(item) for every item in parallel -> results in item order (None for a failure or one slower than budget)."""
+    """fn(item) for every item in parallel -> results in item order (None for a failure or one slower than budget).
+    A task slower than the budget keeps running in the background (Python cannot stop a thread), so fn must never
+    write a file another rung may use: write to its own staging path and let the caller promote what it accepts."""
     ex = cf.ThreadPoolExecutor(workers)
     futs = [ex.submit(fn, x) for x in items]
     cf.wait(futs, timeout=budget)
@@ -523,6 +547,7 @@ def _parallel(fn, items, workers=4, budget=120):
             out.append(f.result(timeout=0) if f.done() else None)
         except Exception:
             out.append(None)
+    LATE.extend(f for f in futs if not f.done())
     ex.shutdown(wait=False, cancel_futures=True)
     return out
 
@@ -552,6 +577,44 @@ def stock_prefetch(scene, d):
     return [g for g in got if g]
 
 
+HD_LATER = False   # topic_video sets it: a winner's HD file is fetched after the checks (hd_fetch), not inside them
+_HD = {"todo": []}
+
+
+def hd_fetch(budget=600):
+    """The HD files of the stock winners picked with HD_LATER, fetched in parallel with no GPU held. Each lands on a
+    staging path and replaces the preview copy atomically; its last frame (the scene's still) is taken again.
+    A download that fails or is late leaves the preview in place. -> how many were upgraded."""
+    todo, _HD["todo"] = _HD["todo"], []
+    if not todo:
+        return 0
+
+    def one(it):
+        c, out = it
+        part = out.with_name(out.stem + ".hd_part.mp4")
+        try:
+            if not _fetch_clip(dict(c), part, preview=False):
+                return False
+            return part
+        except Exception:
+            return False
+
+    got = _parallel(one, todo, workers=3, budget=budget)
+    n = 0
+    for (c, out), part in zip(todo, got):
+        if not part:
+            continue
+        try:
+            os.replace(part, out)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-sseof", "-0.1", "-i", str(out), "-frames:v", "1", "-q:v", "2",
+                            str(out.with_suffix(".jpg"))], capture_output=True, timeout=60)
+            n += 1
+        except OSError:
+            Path(part).unlink(missing_ok=True)
+    log(f"stock: HD files for {n} of {len(todo)} clip(s) (the rest keep their preview)")
+    return n
+
+
 def stock_video(scene, out_mp4, ask, tmp):
     k = _skey(scene)
     items = PRE[k].get("stock") if k in PRE and "stock" in PRE[k] else stock_prefetch(scene, Path(tmp) / "stock_live")
@@ -565,11 +628,16 @@ def stock_video(scene, out_mp4, ask, tmp):
             log(f"    stock {c['src']}: {why}")
             if not ok:
                 continue
-            try:   # the winner's HD file (the preview stays if that download fails)
-                if c.get("film") or not c.get("preview") or c["preview"] == c["url"] or not _fetch_clip(c, out_mp4, preview=False):
-                    shutil.copyfile(mp4, out_mp4)
-            except Exception:
+            hd = not (c.get("film") or not c.get("preview") or c["preview"] == c["url"])
+            if hd and HD_LATER:   # review VF-002: the HD download happens after the GPU session, not inside it
                 shutil.copyfile(mp4, out_mp4)
+                _HD["todo"].append((c, Path(out_mp4)))
+            else:
+                try:   # the winner's HD file (the preview stays if that download fails)
+                    if not hd or not _fetch_clip(c, out_mp4, preview=False):
+                        shutil.copyfile(mp4, out_mp4)
+                except Exception:
+                    shutil.copyfile(mp4, out_mp4)
             claim(c)
             return c
     Path(out_mp4).unlink(missing_ok=True)
@@ -788,8 +856,12 @@ def real_photo(scene, out_jpg, ask):
     return None
 
 
+PRE_GEN = [0]   # bumped when PRE is cleared: a prefetch from an older generation finishing late is dropped
+
+
 def prefetch(scene, d, rungs=("person", "stock", "photo")):
     """Every rung's candidates for one shot, no GPU -> PRE[shot]. Safe to run for many shots at once."""
+    gen = PRE_GEN[0]
     k = _skey(scene)
     d = Path(d) / k
     got = {"log": []}
@@ -798,8 +870,15 @@ def prefetch(scene, d, rungs=("person", "stock", "photo")):
         _prefetch(scene, d, rungs, got)
     finally:
         _TL.buf = None
+    if gen != PRE_GEN[0]:
+        return 0   # too late: the run has moved on and cleared the cache
     PRE[k] = got
     return sum(len(v) for kk, v in got.items() if kk != "log")
+
+
+def clear_prefetch():
+    PRE_GEN[0] += 1
+    PRE.clear()
 
 
 def replay(scene):
@@ -925,7 +1004,9 @@ def sketch_visual(people, scene):
 CF_EXHAUSTED = False   # set once Cloudflare says today's free allowance is used: no more calls this run
 
 
-def cloudflare_still(prompt, out_jpg, account_id):
+def cloudflare_still(prompt, out_jpg, account_id, medium="photo"):
+    """medium (review VF-008): "photo" gets the photorealistic lead-in; any drawn medium ("drawing" - a woodcut, sketch
+    or illustration) never does, so the drawing instruction is not contradicted."""
     global CF_EXHAUSTED
     if CF_EXHAUSTED:
         raise RuntimeError("Cloudflare's free daily allowance is used up (skipped)")
@@ -934,8 +1015,8 @@ def cloudflare_still(prompt, out_jpg, account_id):
     if not (account_id and tok):
         raise RuntimeError("Cloudflare account id (topic_config.json) or API token (Credential Manager) missing")
     body = re.sub(r"\(Same .*?\)|\bNot: [^.]*\.", "", prompt).strip()   # FLUX draws what a "Not:" names
-    head = ("Wide 16:9 landscape image. " if "courtroom-sketch" in body   # an artist's rendition stays a drawing
-            else "Photorealistic, cinematic wide 16:9 landscape image. ")
+    drawn = medium != "photo" or "courtroom-sketch" in body   # an artist's rendition stays a drawing
+    head = "Wide 16:9 landscape image. " if drawn else "Photorealistic, cinematic wide 16:9 landscape image. "
     p = head + body + " No text, letters, logos or watermarks."
     r = requests.post(f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell",
                       headers={"Authorization": f"Bearer {tok}"}, json={"prompt": p[:2000], "steps": 8}, timeout=90)
@@ -996,7 +1077,7 @@ def bing_make(scene, out_jpg):
 
 def cloud_make(scene, out_jpg, account_id):
     """No GPU: one Cloudflare FLUX still; checked later. -> True when made (errors logged by the caller)."""
-    cloudflare_still(scene["visual"], out_jpg, account_id)
+    cloudflare_still(scene["visual"], out_jpg, account_id, medium=scene.get("medium", "photo"))
     return Path(out_jpg).is_file()
 
 
@@ -1038,7 +1119,8 @@ def stylized_scene(scene):
     """-> (the scene with a stylized prompt as its visual, style name)."""
     shot = " ".join(str(scene.get("visual") or scene.get("shot") or scene.get("narration") or "").split())[:700]
     st = "woodcut" if historical(scene) else "court" if (scene.get("people") or _PEOPLE.search(shot)) else "editorial"
-    return dict(scene, visual=f"{STYLES[st]}. The picture shows: {shot}. No words, letters, numbers, captions, signs or logos."), st
+    return dict(scene, medium="drawing",
+                visual=f"{STYLES[st]}. The picture shows: {shot}. No words, letters, numbers, captions, signs or logos."), st
 
 
 def stylized_still(scene, out_jpg, account_id):
