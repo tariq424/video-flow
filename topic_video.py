@@ -36,6 +36,8 @@ import flow_generate as fg        # noqa: E402
 import visual_ladder as vl        # noqa: E402
 import legal_mode as lm           # noqa: E402
 import own_clips as oc            # noqa: E402
+import stage_scene as stg         # noqa: E402
+import reference_looks as rl      # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
@@ -396,7 +398,7 @@ picture changes with what the narration is about at that moment.
 THE WHOLE SCENE'S NARRATION (context): "{scene}"
 THE SCENE'S FIRST PICTURE IDEA (mood and place only): "{visual}"
 PEOPLE NAMED IN THE SCENE: {people}
-The shots' narration, in order:
+{looks}The shots' narration, in order:
 {lines}
 For EACH shot, in the same order:
 - "visual": the picture for this shot as ONE photorealistic 16:9 shot, 60-100 words of flowing description, because the
@@ -481,6 +483,7 @@ def split_shots(p, wpm=150, lo=10, hi=28):
                                          scene=_norm_words(sc.get("narration", "")).replace('"', "'")[:1500],
                                          visual=str(sc.get("shot") or sc.get("visual") or "").replace('"', "'")[:400],
                                          people=", ".join(sc.get("people") or []) or "none", k=len(parts),
+                                         looks=rl.block(p.get("looks")),
                                          lines="\n".join(f"{i + 1}. {x}" for i, x in enumerate(parts))),
                             max_tokens=8000 + 1500 * len(parts))   # its thinking comes out of the same budget
                 got = _json_of(reply).get("shots") or []
@@ -589,7 +592,10 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
         log(f"your clips: looking at them ({clips})")
         oc.describe(clips)
         footage = oc.brief(clips)
-    p = apply_people(split_shots(polish(plan(topic, minutes, target, explainer, legal, footage)), cfg(target)["words_per_minute"]))
+    p = polish(plan(topic, minutes, target, explainer, legal, footage))
+    if cfg(target).get("reference_looks", True):   # owner, 2026-12-13: shot prompts describe the real things from their photos
+        p["looks"] = rl.gather(p, ask)
+    p = apply_people(split_shots(p, cfg(target)["words_per_minute"]))
     if clips:
         p["own_clips"] = str(Path(clips).resolve())
     text, video = script_from_plan(p, slots, explainer, int(cfg(target)["max_explainers"]))
@@ -965,6 +971,24 @@ def _have(meta, t, s):
     return (Path(t) / s["asset"]).is_file() and rec.get("source") == "stock" and rec.get("prompt_hash") == s["hash"]
 
 
+def _stage(t, p, s, sc, meta):
+    """A STAGE scene (stage_scene.py) for shot s, saved as its [VIDEO] clip. -> True when it was made."""
+    n = s["n"]
+    if not cfg(t).get("stage_on", True):
+        return False
+    secs = len(s["narration"].split()) * 60.0 / float(cfg(t)["words_per_minute"])
+    out = t / f"scene_{n:02d}.mp4"
+    log(f"[{n:02d}] STAGE: a 3D scene made in code ...")
+    if not stg.scene_clip(sc.get("shot") or sc.get("visual") or s["prompt"], s["narration"], secs, out, t / "topic_tmp",
+                          title=p.get("title", ""), ask=ask, samples=int(cfg(t).get("stage_samples", 24))):
+        return False
+    if s["mode"] != "video":
+        _set_video_tag(t, n, True)
+    _, rows_now = _rows(t)
+    sv = next(r for r in rows_now if r["n"] == n)
+    return fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, out.read_bytes(), "stage")
+
+
 def cmd_visuals(target):
     t = Path(target)
     p = json.loads((t / "topic_plan.json").read_text(encoding="utf-8"))
@@ -1148,6 +1172,9 @@ def cmd_visuals(target):
         if vl.bing_still(sc, t / s["asset"]):   # Bing Image Creator (owner, 2026-12-12)
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "bing", "ts": now()}
             continue
+        if not real.get("people") and _stage(t, p, s, sc, meta):   # a 3D scene made in code (STAGE kit; owner, 2026-12-13)
+            vl.TRACE.append("stage: 3D scene made in code")
+            continue
         log(f"[{n:02d}] no rung passed -> Flow")
         flow_n.append(n)
     fg._save_meta(t, meta)
@@ -1187,6 +1214,12 @@ def cmd_visuals(target):
             shutil.copyfile(extra, t / s["asset"])
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "flow", "ts": now()}
             log(f"[{s['n']:02d}] uses its second Flow still in place of the clip")
+    for s in rows:   # the last net: a STAGE scene for any shot still empty (people as abstract figures), then FLUX unchecked
+        if not _have(meta, t, s) and s["mode"] != "explainer":
+            sc = dict(p["scenes"][s["n"] - 1]) if s["n"] - 1 < len(p["scenes"]) else {}
+            sc.update(narration=s["narration"], visual=s["prompt"])
+            if _stage(t, p, s, sc, meta):
+                text, rows = _rows(t)
     for s in rows:
         if not _have(meta, t, s):
             try:
