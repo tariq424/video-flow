@@ -37,7 +37,8 @@ const DBG = 9300 + Math.floor(Math.random() * 500);
 const PAGE = args.page || 'player.html';
 const url = `http://127.0.0.1:${PORT}/${PAGE}?style=${encodeURIComponent(STYLE)}&headless=1&w=${Number(args.w) || 1920}&h=${Number(args.h) || 1080}`;
 const chrome = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
-  '--window-size=1920,1080', '--hide-scrollbars', '--mute-audio', '--ignore-gpu-blocklist', '--enable-gpu', '--use-angle=d3d11', '--enable-unsafe-webgpu', url], { stdio: 'ignore' });
+  '--window-size=1920,1080', '--hide-scrollbars', '--mute-audio', ...(args.cpu ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-compositing']   // --cpu: software WebGL (the GPU is busy)
+    : ['--ignore-gpu-blocklist', '--enable-gpu', '--use-angle=d3d11', '--enable-unsafe-webgpu']), url], { stdio: 'ignore' });
 let finished = false;
 const cleanup = () => { try { chrome.kill(); } catch {} server.close(); setTimeout(() => { try { fs.rmSync(profile, { recursive: true, force: true }); } catch {} }, 1500); };
 process.on('exit', () => { if (!finished) cleanup(); });

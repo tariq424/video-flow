@@ -1009,6 +1009,56 @@ def ai_check(scene, out_jpg, label):
     return ok
 
 
+# ------------------------------------------------------------------ rung 3c: the stylized / court-artist fallback
+# owner, 2026-12-14: "Do not let it give up just because it can't find a real photo." When stock and the photoreal AI stills
+# fail, the same shot is asked for as a STYLIZED picture: a period woodcut / engraving for a historical scene, a courtroom
+# sketch for people, an editorial ink-and-wash illustration otherwise. Cloudflare first, Bing when its allowance is gone.
+STYLES = {
+    "woodcut": ("A hand-carved woodcut print in the manner of a 19th-century newspaper engraving: bold black linework, "
+                "cross-hatched shading, aged cream paper, period-accurate clothing, buildings and objects, no modern items"),
+    "court": ("A courtroom-artist sketch in pastel and pencil on toned paper: loose confident strokes, faces only loosely "
+              "suggested, warm muted colours, the room and the people's gestures clear"),
+    "editorial": ("An editorial ink-and-watercolour illustration for a serious news magazine: clean ink lines, muted washes, "
+                  "simple strong composition, clearly showing the subject"),
+}
+HISTORIC = re.compile(
+    r"\b(1[0-8]\d\d|19[0-3]\d)s?\b|\b(\d{1,2}(st|nd|rd|th)[- ]century|ancient|medieval|middle ages|renaissance|victorian|"
+    r"colonial|emperor|pharaoh|dynasty|kingdom|tsar|czar|sultan|caliph|samurai|shogun|knights?|crusades?|civil war|"
+    r"world war|napoleon|roman|romans|viking|pilgrims|founding fathers|bronze age|iron age|stone age|prehistoric|antiquity)\b", re.I)
+_PEOPLE = re.compile(r"\b(man|men|woman|women|people|crowd|person|soldiers?|judge|jury|officials?|leaders?|president|workers?|"
+                     r"farmers?|children|family|families|politicians?|protesters?|officers?|crew|passengers?)\b", re.I)
+
+
+def historical(scene):
+    text = " ".join(str(scene.get(k) or "") for k in ("visual", "shot", "narration"))
+    return bool(HISTORIC.search(text) or (ERA and re.search(r"\b(1[0-8]\d\d|19[0-3]\d)", str(ERA))))
+
+
+def stylized_scene(scene):
+    """-> (the scene with a stylized prompt as its visual, style name)."""
+    shot = " ".join(str(scene.get("visual") or scene.get("shot") or scene.get("narration") or "").split())[:700]
+    st = "woodcut" if historical(scene) else "court" if (scene.get("people") or _PEOPLE.search(shot)) else "editorial"
+    return dict(scene, visual=f"{STYLES[st]}. The picture shows: {shot}. No words, letters, numbers, captions, signs or logos."), st
+
+
+def stylized_still(scene, out_jpg, account_id):
+    """One stylized still of the scene, checked like any AI still. -> True when it passed."""
+    sty, st = stylized_scene(scene)
+    made = False
+    if not CF_EXHAUSTED and account_id:
+        try:
+            made = cloud_make(sty, out_jpg, account_id)
+        except Exception as e:
+            log(f"    stylized ({st}) cloudflare: {str(e)[:100]}")
+    if not made:
+        made = bing_make(sty, out_jpg)
+    if not made:
+        log(f"    stylized ({st}): no maker made a picture")
+        return False
+    with vision_session("stylized still"):
+        return ai_check(sty, out_jpg, f"stylized {st}")
+
+
 def bing_still(scene, out_jpg):
     global BING_OFF
     if BING_OFF:

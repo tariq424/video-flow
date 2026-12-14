@@ -305,8 +305,15 @@ def scene_clip(shot, narration, duration, out_mp4, work, title="", ask=None, sam
         gen.write_text("window.STAGE_CONTENT = " + json.dumps(content, ensure_ascii=False) + ";\n"
                        + (KIT / "templates" / "scene-atlas.js").read_text(encoding="utf-8"), encoding="utf-8")
         page = ["--page", "atlas/player.html", "--w", "1920", "--h", "1080", "--style", slug]
+        import contextlib
         import interlock
-        with interlock.gpu("STAGE scene " + out_mp4.stem):
+        busy = interlock.gpu_busy()   # owner 2026-12-14: never wait for a busy GPU when the CPU can draw it
+        if busy:
+            log(f"    stage: the GPU is busy ({interlock.describe(busy)}) - drawn on the CPU instead")
+            page = ["--page", "atlas/player.html", "--w", "1280", "--h", "720", "--style", slug, "--cpu"]   # 720p: ~2x faster
+            samples = min(samples, 2)
+            timeout = max(timeout, int(duration * 90) + 240)
+        with (contextlib.nullcontext() if busy else interlock.gpu("STAGE scene " + out_mp4.stem)):
             sd = wd / f"{slug}_stills"   # two stills (mid, end) must draw something before the full render is spent
             r = subprocess.run([node, "tools/render.mjs", *page, "--stills", f"{duration * 0.5:.2f},{duration - 0.3:.2f}",
                                 "--out", str(sd)], cwd=str(KIT), capture_output=True, text=True, timeout=180)
