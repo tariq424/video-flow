@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas Player</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0908; color: #eee; font: 13px system-ui, sans-serif; }
+  #wrap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+</style>
+</head>
+<body>
+<!-- Futurepedia 3D Style Atlas styles (owner, 2026-11-30), on the atlas STAGE + SOUND kits, unchanged.
+     ?style=<slug or generated name>&w=1920&h=1080 ; same headless hooks as ../player.html (READY, renderFrame, renderAudio). -->
+<div id="wrap"><canvas id="c"></canvas></div>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js" } }</script>
+<script type="module">
+import * as THREE from 'three';
+window.THREE = THREE;
+const load = (src) => new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => bad(new Error('load ' + src)); document.head.appendChild(s); });
+const qs = new URLSearchParams(location.search);
+const name = qs.get('style') || 'data-skyline';
+const W = Number(qs.get('w')) || 1920, H = Number(qs.get('h')) || 1080;
+const canvas = document.getElementById('c'); canvas.width = W; canvas.height = H;
+await load('lib/stage.js'); await load('lib/sound.js'); await load(`styles/${name}.js`);
+if (window.STAGE_PRELOAD) await Promise.all(window.STAGE_PRELOAD);   // pictures a style draws (Asset Bible plates) are loaded first
+// owner 2026-12-02: a scene per sentence in ONE render. A generated file may register several scene styles and set
+// window.STAGE_SEQUENCE = [{start, end}] (one per style, in order): each scene renders on its own canvas and the player
+// shows the one whose sentence is being spoken. One continuous video, nothing stitched.
+const SEQ = Array.isArray(window.STAGE_SEQUENCE) && window.STAGE_SEQUENCE.length ? window.STAGE_SEQUENCE : null;
+const seqStyles = SEQ ? window.STYLES.slice(-SEQ.length) : null;
+const style = window.STYLES[window.STYLES.length - 1];
+// the families the style asks for, from Google Fonts (K.run then waits for each spec)
+const fams = [...new Set((seqStyles || [style]).flatMap((st) => st.fonts || []).map((f) => (f.match(/"([^"]+)"/) || [])[1]).filter(Boolean))];
+if (fams.length) {
+  const l = document.createElement('link'); l.rel = 'stylesheet';
+  l.href = 'https://fonts.googleapis.com/css2?' + fams.map((f) => 'family=' + f.replace(/ /g, '+') + ':wght@300;400;500;600;700;800').join('&') + '&display=block';
+  document.head.appendChild(l); await new Promise((r) => { l.onload = r; l.onerror = r; setTimeout(r, 8000); });
+}
+if (SEQ) {
+  // one live scene at a time: Chrome keeps only so many WebGL contexts, and 12 at once lost the older ones (a sentence
+  // showed an earlier sentence's scene). A scene is built when its sentence starts and released when the next one begins.
+  const parts = seqStyles.map((st, i) => ({ st, S: null, c: null, start: Number(SEQ[i].start) || 0 }));
+  let live = null;
+  const open = async (p) => {
+    if (live === p) return p;
+    if (live) { try { live.S.renderer.dispose(); live.S.renderer.forceContextLoss(); } catch (e) {} live.S = null; live.c = null; }
+    p.c = document.createElement('canvas'); p.c.width = W; p.c.height = H;
+    p.S = await window.K.run(p.c, p.st, { width: W, height: H }); live = p; return p;
+  };
+  await open(parts[0]);
+  const g2 = canvas.getContext('2d'), total = Number(SEQ[SEQ.length - 1].end) || 6;
+  const at = (t) => parts.reduce((p, x) => (t >= x.start - 1e-6 ? x : p), parts[0]);
+  window.DURATION = total; window.FPS = (seqStyles[0].render && seqStyles[0].render.fps) || 30;
+  const gl = live.S.renderer.getContext(), dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  window.GPU = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'webgl';
+  const show = async (t, n) => { const p = await open(at(t)); p.S.seek(Math.max(0, Math.min(t - p.start, p.S.duration)), n || undefined); g2.drawImage(p.c, 0, 0, W, H); };
+  window.seek = (t) => show(t, 3);
+  window.renderFrame = async (t, n, type = 'image/jpeg', q = 0.95) => { await show(t, n); return canvas.toDataURL(type, q); };
+  window.renderAudio = async () => {   // the narration is the sound of a sequence: a silent track of the right length,
+    // 8 kHz mono (a 48 kHz stereo minute is 15 MB of text over the debug link, and that stalled the render)
+    const sr = 8000, n = Math.round(total * sr), ab = new ArrayBuffer(44 + n * 2), v = new DataView(ab);
+    const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, n * 2, true);
+    const b = new Uint8Array(ab); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+} else {
+const S = await window.K.run(canvas, style, { width: W, height: H });
+window.DURATION = S.duration; window.FPS = (style.render && style.render.fps) || 30;
+const gl = S.renderer.getContext(), dbg = gl.getExtension('WEBGL_debug_renderer_info');
+window.GPU = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'webgl';
+window.seek = (t) => S.seek(t, 3);
+window.renderFrame = async (t, n, type = 'image/jpeg', q = 0.95) => { S.seek(t, n || undefined); return canvas.toDataURL(type, q); };
+window.renderAudio = async (sr = 48000) => {
+  const r = await window.SOUND.renderOffline((k) => style.sound && style.sound(k), S.duration, sr, { voiceover: false });
+  // the atlas kit returns interleaved float samples: write them as a 16-bit stereo WAV (normalised later by ffmpeg)
+  const n = r.inter.length, g = r.peak > 1 ? 1 / r.peak : 1, ab = new ArrayBuffer(44 + n * 2), v = new DataView(ab);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 2, true); v.setUint32(24, r.sr, true); v.setUint32(28, r.sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, r.inter[i] * g)) * 32767, true);
+  const b = new Uint8Array(ab); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return btoa(s);
+};
+}
+window.READY = true;
+</script>
+</body>
+</html>
