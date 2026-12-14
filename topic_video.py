@@ -300,9 +300,21 @@ _NUMW = ("zero one two three four five six seven eight nine ten eleven twelve th
 
 
 def _numbers(s):
-    """The numbers a sentence states - digits and spelled-out number words."""
+    """The numbers a sentence states - digits and spelled-out number words. A lone "one" is a word, not a figure
+    ("Jews are one people", "one of the founders"; owner, 2026-12-13): it counts only inside a bigger number
+    ("one hundred", "twenty-one") or before "percent"."""
     t = s.lower()
-    return set(re.findall(r"\d[\d.,]*", t)) | {w for w in re.findall(r"[a-z]+", t) if w in _NUMW}
+    ws = re.findall(r"[a-z]+", t)
+    out = set(re.findall(r"\d[\d.,]*", t))
+    for i, w in enumerate(ws):
+        if w not in _NUMW:
+            continue
+        if w == "one":
+            near = {ws[i - 1] if i else "", ws[i + 1] if i + 1 < len(ws) else ""}
+            if not (near & (set(_NUMW) - {"one"}) or "percent" in near):
+                continue
+        out.add(w)
+    return out
 
 
 def _bad_numbers(hook, rest):
