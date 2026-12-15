@@ -1099,6 +1099,79 @@ def grok_make(scene, out_jpg):
     return True
 
 
+# ------------------------------------------------------------------ rung 3d: ImageBot (Grok Bot desktop app)
+# owner, 2026-12-15: after grok. ImageBot is a bot in the Grok Bot desktop app: it makes the picture with Grok Imagine and
+# copies it to F:\ImageBot\<name>.jpg; tools/imagebot_request.mjs asks it through the local grok-bridge. Beats never wait:
+# a hard timeout, and anything short of a fresh file is a normal climb to the next rung. Each copy to the PC still needs
+# an "Allow once" click in Grok Bot, so an unattended run times out: two timeouts in a row (or Grok Bot not on its debug
+# port) turn the rung off for the rest of the run, so it cannot cost every shot three minutes.
+NODE = os.environ.get("NODE_EXE", r"C:\Program Files\nodejs\node.exe")
+IMAGEBOT_CLI = Path(__file__).resolve().parent / "tools" / "imagebot_request.mjs"
+IMAGEBOT_WAIT_S = 170   # the CLI's own wait; the whole call is cut at about 180 s plus start-up
+IMAGEBOT_OFF = None     # why ImageBot is off for this run
+_IMAGEBOT_MISSES = [0]
+
+
+def imagebot_prompt(scene, aspect="16:9"):
+    named = [str(n) for n in (scene.get("people") or []) if str(n).strip()]
+    text = (f"Make one image with Grok Imagine. Aspect ratio {aspect}"
+            f" ({'landscape' if aspect == '16:9' else 'portrait'}). Photorealistic, cinematic, unless the description"
+            f" says otherwise. No text, captions or watermarks in the picture.\n\n{' '.join(str(scene['visual']).split())}")
+    if named:   # never a made-up face standing in for a real, named person
+        text += ("\n\nDo not show the face of any real, named person: show them from behind, in silhouette, at a"
+                 " distance, or show their hands, workplace or objects instead.")
+    return text + "\n\nSave it to F:\\ImageBot\\ and reply with that file path on its own line."
+
+
+def imagebot_request(prompt, wait_s=IMAGEBOT_WAIT_S):
+    """-> the CLI's JSON {ok, path, reply, reason, secs}; never raises."""
+    import tempfile
+    fd, pf = tempfile.mkstemp(suffix=".txt", prefix="imagebot_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(prompt)
+        r = subprocess.run([NODE, str(IMAGEBOT_CLI), "--prompt-file", pf, "--wait", str(wait_s)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=wait_s + 30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        line = next((x for x in reversed(r.stdout.splitlines()) if x.strip().startswith("{")), "")
+        return json.loads(line) if line else {"ok": False, "reason": (r.stderr or "no output")[-200:]}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": f"timeout after {wait_s + 30} s"}
+    except Exception as e:
+        return {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:150]}"}
+    finally:
+        Path(pf).unlink(missing_ok=True)
+
+
+def imagebot_make(scene, out_jpg, aspect="16:9"):
+    """No GPU: one ImageBot picture, fitted like the grok rung's (cropped near 16:9, otherwise whole over a blurred
+    fill - never stretched); it is checked later with the others. -> True when a picture was made."""
+    global IMAGEBOT_OFF
+    if IMAGEBOT_OFF:
+        return False
+    res = imagebot_request(imagebot_prompt(scene, aspect))
+    if not res.get("ok"):
+        why = str(res.get("reason") or "no picture")
+        log(f"    imagebot: {why[:160]}")
+        if "debug port" in why:
+            IMAGEBOT_OFF = why
+        elif "timeout" in why or "no reply within" in why:
+            _IMAGEBOT_MISSES[0] += 1
+            if _IMAGEBOT_MISSES[0] >= 2:
+                IMAGEBOT_OFF = "two timeouts in a row (an 'Allow once' approval is probably waiting in Grok Bot)"
+                log(f"    imagebot: off for this run - {IMAGEBOT_OFF}")
+        return False
+    _IMAGEBOT_MISSES[0] = 0
+    try:
+        data = Path(res["path"]).read_bytes()
+        _to_jpg_fit(data, out_jpg)
+    except Exception as e:
+        log(f"    imagebot: {type(e).__name__}: {str(e)[:100]}")
+        return False
+    log(f"    imagebot: {res['path']} in {res.get('secs', '?')} s")
+    return True
+
+
 def cloud_make(scene, out_jpg, account_id):
     """No GPU: one Cloudflare FLUX still; checked later. -> True when made (errors logged by the caller)."""
     cloudflare_still(scene["visual"], out_jpg, account_id, medium=scene.get("medium", "photo"))
