@@ -1101,15 +1101,17 @@ def grok_make(scene, out_jpg):
 
 # ------------------------------------------------------------------ rung 3d: ImageBot (Grok Bot desktop app)
 # owner, 2026-12-15: after grok. ImageBot is a bot in the Grok Bot desktop app: it makes the picture with Grok Imagine and
-# copies it to F:\ImageBot\<name>.jpg; tools/imagebot_request.mjs asks it through the local grok-bridge. Beats never wait:
-# a hard timeout, and anything short of a fresh file is a normal climb to the next rung. Each copy to the PC still needs
-# an "Allow once" click in Grok Bot, so an unattended run times out: two timeouts in a row (or Grok Bot not on its debug
-# port) turn the rung off for the rest of the run, so it cannot cost every shot three minutes.
+# attaches it to its reply; tools/imagebot_request.mjs runs the grok-bridge's shared CLI, which saves the attachment to
+# F:\ImageBot\<run-id>\ (fully unattended since 2026-12-15: no "Allow once" copy to the PC). Beats never wait: a hard
+# timeout, and anything short of a saved picture is a normal climb to the next rung. Two timeouts in a row (or Grok Bot
+# not on its debug port) turn the rung off for the rest of the run, so it cannot cost every shot three minutes.
+# A shot whose visual description is empty or a placeholder is never sent (it climbs), and the exact prompt is logged.
 NODE = os.environ.get("NODE_EXE", r"C:\Program Files\nodejs\node.exe")
 IMAGEBOT_CLI = Path(__file__).resolve().parent / "tools" / "imagebot_request.mjs"
 IMAGEBOT_WAIT_S = 170   # the CLI's own wait; the whole call is cut at about 180 s plus start-up
 IMAGEBOT_OFF = None     # why ImageBot is off for this run
 _IMAGEBOT_MISSES = [0]
+IMAGEBOT_MIN_WORDS = 4  # a description shorter than this is a placeholder ("a beat"), not something to draw
 
 
 def imagebot_prompt(scene, aspect="16:9"):
@@ -1120,7 +1122,7 @@ def imagebot_prompt(scene, aspect="16:9"):
     if named:   # never a made-up face standing in for a real, named person
         text += ("\n\nDo not show the face of any real, named person: show them from behind, in silhouette, at a"
                  " distance, or show their hands, workplace or objects instead.")
-    return text + "\n\nSave it to F:\\ImageBot\\ and reply with that file path on its own line."
+    return text   # the shared CLI adds "Attach the image to your reply. Do not copy it to the PC."
 
 
 def imagebot_request(prompt, wait_s=IMAGEBOT_WAIT_S):
@@ -1128,7 +1130,7 @@ def imagebot_request(prompt, wait_s=IMAGEBOT_WAIT_S):
     import tempfile
     fd, pf = tempfile.mkstemp(suffix=".txt", prefix="imagebot_")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:   # byte for byte: no \r\n on Windows
             fh.write(prompt)
         r = subprocess.run([NODE, str(IMAGEBOT_CLI), "--prompt-file", pf, "--wait", str(wait_s)],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=wait_s + 30,
@@ -1149,16 +1151,24 @@ def imagebot_make(scene, out_jpg, aspect="16:9"):
     global IMAGEBOT_OFF
     if IMAGEBOT_OFF:
         return False
-    res = imagebot_request(imagebot_prompt(scene, aspect))
+    visual = " ".join(str(scene.get("visual") or "").split())
+    if len(visual.split()) < IMAGEBOT_MIN_WORDS:
+        log(f"    imagebot: skipped - no real visual description ({visual!r})")
+        return False
+    prompt = imagebot_prompt(scene, aspect)
+    log("    imagebot: prompt " + json.dumps(prompt, ensure_ascii=False))
+    res = imagebot_request(prompt)
+    if res.get("sent") and res["sent"] != prompt:
+        log("    imagebot: sent " + json.dumps(res["sent"], ensure_ascii=False))
     if not res.get("ok"):
         why = str(res.get("reason") or "no picture")
         log(f"    imagebot: {why[:160]}")
         if "debug port" in why:
             IMAGEBOT_OFF = why
-        elif "timeout" in why or "no reply within" in why:
+        elif "timeout" in why or "no reply within" in why or "no picture within" in why:
             _IMAGEBOT_MISSES[0] += 1
             if _IMAGEBOT_MISSES[0] >= 2:
-                IMAGEBOT_OFF = "two timeouts in a row (an 'Allow once' approval is probably waiting in Grok Bot)"
+                IMAGEBOT_OFF = "two timeouts in a row (ImageBot is not answering with pictures)"
                 log(f"    imagebot: off for this run - {IMAGEBOT_OFF}")
         return False
     _IMAGEBOT_MISSES[0] = 0
