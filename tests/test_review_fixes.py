@@ -348,3 +348,20 @@ def test_explainer_node_timeout_kills_fast(tmp_path, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         ex._node([], timeout=2)
     assert time.time() - t0 < 15
+
+
+def test_grok_rung_blocker_turns_it_off(tmp_path, monkeypatch):
+    """owner 2026-12-14: Grok is a picture rung; a block (signed out, limit) turns it off for the run, a refused prompt
+    only skips that scene."""
+    import visual_ladder as vl, grok_profile as gp
+    monkeypatch.setattr(vl, "GROK_OFF", None)
+    monkeypatch.setattr(gp, "generate", lambda p: (_ for _ in ()).throw(gp.Blocker("Grok: content policy - refused")))
+    assert vl.grok_make({"visual": "x"}, tmp_path / "a.jpg") is False and vl.GROK_OFF is None
+    monkeypatch.setattr(gp, "generate", lambda p: (_ for _ in ()).throw(gp.Blocker("Grok is signed out")))
+    assert vl.grok_make({"visual": "x"}, tmp_path / "a.jpg") is False and vl.GROK_OFF
+    from PIL import Image
+    import io
+    buf = io.BytesIO(); Image.new("RGB", (64, 36), (90, 120, 160)).save(buf, "PNG")
+    monkeypatch.setattr(vl, "GROK_OFF", None)
+    monkeypatch.setattr(gp, "generate", lambda p: buf.getvalue())
+    assert vl.grok_make({"visual": "x"}, tmp_path / "b.jpg") and (tmp_path / "b.jpg").is_file()

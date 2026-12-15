@@ -1588,7 +1588,7 @@ def cmd_visuals(target):
     fg._save_meta(t, meta)
 
     def ai_batch(items):
-        """The AI rungs for several scenes: Cloudflare (two tries), Bing Image Creator, a STAGE scene, then Flow.
+        """The AI rungs for several scenes: Cloudflare (two tries), Bing Image Creator, Grok, a STAGE scene, then Flow.
         Owner, 2026-12-13 ("collect all the assets which did not require GPU first"): every scene's picture is MADE
         first (Cloudflare in parallel, Bing one after another - no GPU), then they are all checked in one GPU session."""
         if not items:
@@ -1668,6 +1668,14 @@ def cmd_visuals(target):
                 vl.TRACE = ladder[n]["tried"]
                 made.append(premade(n, "bing") or vl.bing_make(sc, t / srow[n]["asset"]))
             left = check_all(made, "bing creator", "bing")
+        if left and cfg(t).get("grok_on", True) and not vl.GROK_OFF:   # Grok (owner 2026-12-14): its own signed-in
+            log(f"AI stills: Grok for {len(left)} scene(s) ...")   # profile, one picture at a time (~50 s each)
+            made = []
+            for n, sc, _ in left:
+                vl.TRACE = ladder[n]["tried"]
+                part = stage / f"scene_{n:02d}_grok.jpg"
+                made.append(promote((n, sc, None), part if vl.grok_make(sc, part) else None))
+            left = check_all(made, "grok", "grok")
         for n, sc, real in left:
             s = srow[n]
             vl.TRACE = ladder[n]["tried"]
