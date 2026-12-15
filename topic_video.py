@@ -95,9 +95,12 @@ def veo_add(target, n):
 
 
 # ------------------------------------------------------------------ DeepSeek
-def ask(prompt, system=None, search=False, max_tokens=4000):
+FAST_MODEL = "deepseek-chat"   # non-thinking: shot splitting in ~2 s instead of ~40 s (2026-12-15)
+
+
+def ask(prompt, system=None, search=False, max_tokens=4000, model=None):
     from deepseek_client import ask as _ask
-    return _ask(prompt, system=system, search=search, max_tokens=max_tokens)
+    return _ask(prompt, system=system, search=search, max_tokens=max_tokens, model=model)
 
 
 def _json_of(text):
@@ -573,7 +576,7 @@ def _clean_queries(v, fallback=""):
     return qs or ([fallback] if fallback else [])
 
 
-SPLIT_WORKERS = 6
+SPLIT_WORKERS = 8
 KODA_GRACE_S = 90   # after the AI rungs and Flow: how long Koda's late answers may still take
 
 
@@ -592,7 +595,7 @@ def split_shots(p, wpm=150, lo=10, hi=28):
             parts = [_norm_words(sc.get("narration", ""))]
         assert _norm_words(" ".join(parts)) == _norm_words(sc["narration"])
         pics = None
-        for _ in range(2):
+        for attempt in range(3):   # the fast model first; the thinking model only when its answer is unusable
             try:
                 reply = ask(SPLIT.format(title=str(p.get("title") or "").replace('"', "'"),
                                          scene=_norm_words(sc.get("narration", "")).replace('"', "'")[:1500],
@@ -600,7 +603,9 @@ def split_shots(p, wpm=150, lo=10, hi=28):
                                          people=", ".join(sc.get("people") or []) or "none", k=len(parts),
                                          looks=rl.block(p.get("looks")),
                                          lines="\n".join(f"{i + 1}. {x}" for i, x in enumerate(parts))),
-                            max_tokens=8000 + 1500 * len(parts))   # its thinking comes out of the same budget
+                            # a thinking model's thinking shares this budget; deepseek-chat stops at 8192
+                            max_tokens=8000 if attempt == 0 else 8000 + 1500 * len(parts),
+                            model=FAST_MODEL if attempt == 0 else None)
                 got = _json_of(reply).get("shots") or []
                 if len(got) == len(parts):
                     pics = got
