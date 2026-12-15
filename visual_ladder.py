@@ -1075,6 +1075,30 @@ def bing_make(scene, out_jpg):
     return True
 
 
+GROK_OFF = None   # why Grok is off for this run (set on the first Blocker)
+
+
+def grok_make(scene, out_jpg):
+    """No GPU: Grok makes the picture in the factory's signed-in profile (grok_profile.py, owner 2026-12-14); it is
+    checked later with the others. -> True when a picture was made."""
+    global GROK_OFF
+    if GROK_OFF:
+        return False
+    import grok_profile
+    try:
+        data = grok_profile.generate(scene["visual"])
+    except grok_profile.Blocker as e:
+        log(f"    grok: {e}")
+        if "content policy" not in str(e):   # a refused prompt only skips this scene
+            GROK_OFF = str(e)
+        return False
+    except Exception as e:
+        log(f"    grok: {type(e).__name__}: {str(e)[:100]}")
+        return False
+    _to_jpg(data, out_jpg)
+    return True
+
+
 def cloud_make(scene, out_jpg, account_id):
     """No GPU: one Cloudflare FLUX still; checked later. -> True when made (errors logged by the caller)."""
     cloudflare_still(scene["visual"], out_jpg, account_id, medium=scene.get("medium", "photo"))
