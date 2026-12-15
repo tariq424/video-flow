@@ -241,3 +241,110 @@ def test_stylized_prompt_has_no_photorealism(monkeypatch, tmp_path):
     vl.cloud_make(sty, tmp_path / "a.jpg", "acct")
     vl.cloud_make({"visual": "A modern city at night"}, tmp_path / "b.jpg", "acct")
     assert not sent[0].startswith("Photorealistic") and sent[1].startswith("Photorealistic")
+
+
+def test_chunks_short_tail_with_two_shots():
+    """2026-12-14 aircraft job: a 2-shot narration with a short tail crashed `_chunks` (IndexError)."""
+    import topic_video as tv
+    narr = ("Air flows faster over the curved top of the wing than under its flat bottom, and so the pressure "
+            "above drops while the pressure below stays high. That lifts it.")
+    shots = tv._chunks(narr, 10, 28)
+    assert tv._norm_words(" ".join(shots)) == tv._norm_words(narr)
+    assert all(len(s.split()) >= 10 for s in shots) or len(shots) == 1
+
+
+def test_plan_checkpoint_resume(tmp_path):
+    import topic_video as tv
+    key = {"topic": "t", "minutes": 9.5, "explainer": "auto", "legal": False, "clips": ""}
+    assert tv._checkpoint_load(tmp_path, key) is None
+    tv._checkpoint_save(tmp_path, key, {"scenes": [{"narration": "a", "visual": "b"}]})
+    assert tv._checkpoint_load(tmp_path, key)["plan"]["scenes"][0]["narration"] == "a"
+    assert tv._checkpoint_load(tmp_path, dict(key, minutes=5.0)) is None   # another length writes fresh
+
+
+def test_crash_resume_reuses_script_and_shots(tmp_path, monkeypatch):
+    """owner 2026-12-14: a crash keeps the script, prompts and media - the re-run writes nothing new."""
+    import json, time, pytest, topic_video as tv
+    (tmp_path / "topic.txt").write_text("how planes fly", encoding="utf-8")
+    monkeypatch.setattr(tv, "veo_today", lambda t: (0, 0))
+    monkeypatch.setattr(tv, "cfg", lambda t: {"words_per_minute": 150, "reference_looks": False, "max_explainers": 0})
+    monkeypatch.setattr(tv, "write_storyboard", lambda text, t: [{"narration": x} for x in text.split("\n\n")])
+    sc = [{"visual": "A plane wing in a wind tunnel, smoke lines.", "narration": "Air bends around the wing."}] * 3
+    calls = {"plan": 0, "split": 0}
+    def fake_plan(*a, **k):
+        calls["plan"] += 1
+        return {"title": "Flight", "scenes": [dict(x) for x in sc]}
+    def crash_split(p, wpm):
+        calls["split"] += 1
+        raise IndexError("boom")
+    monkeypatch.setattr(tv, "plan", fake_plan)
+    monkeypatch.setattr(tv, "polish", lambda p: p)
+    monkeypatch.setattr(tv, "split_shots", crash_split)
+    with pytest.raises(IndexError):
+        tv.cmd_plan(tmp_path / "topic.txt", 1, tmp_path)
+    monkeypatch.setattr(tv, "split_shots", lambda p, wpm: (calls.__setitem__("split", calls["split"] + 1), p)[1])
+    tv.cmd_plan(tmp_path / "topic.txt", 1, tmp_path)            # resumes: no new research or writing
+    assert calls == {"plan": 1, "split": 2}
+    first = (tmp_path / "flow_prompts.txt").read_text(encoding="utf-8")
+    tv.cmd_plan(tmp_path / "topic.txt", 1, tmp_path)            # a crash after the plan: same shots, nothing redone
+    assert calls == {"plan": 1, "split": 2}
+    assert (tmp_path / "flow_prompts.txt").read_text(encoding="utf-8") == first
+    r = tmp_path / "renders" / "x"; r.mkdir(parents=True)     # once a render of it exists, a new run starts fresh
+    time.sleep(0.05)
+    (r / "topic_plan.json").write_text(json.dumps({"topic": "how planes fly", "minutes": 1}), encoding="utf-8")
+    tv.cmd_plan(tmp_path / "topic.txt", 1, tmp_path)
+    assert calls["plan"] == 2
+
+
+def test_koda_collect_stops_when_told(monkeypatch, tmp_path):
+    """owner 2026-12-14 ("don't pend"): the Koda wait runs beside other work and ends as soon as the run moves on."""
+    import threading, time, koda_exchange as kx
+    monkeypatch.setattr(kx, "_git", lambda *a, **k: None)
+    monkeypatch.setattr(kx, "REPO", tmp_path)
+    stop, got = threading.Event(), {}
+    th = threading.Thread(target=kx.collect, args=({"requests": {"3": {"request_id": "r3", "target_path": "x"}}}, 600),
+                          kwargs={"got": got, "stop": stop, "every": 30})
+    t0 = time.time(); th.start(); time.sleep(0.3); stop.set(); th.join(5)
+    assert not th.is_alive() and time.time() - t0 < 3 and got == {}
+
+
+def test_card_still_is_lit(tmp_path):
+    import topic_video as tv
+    from PIL import Image, ImageStat
+    out = tmp_path / "scene_01.jpg"
+    tv._card_still(out, 1)
+    assert ImageStat.Stat(Image.open(out).convert("L")).mean[0] >= 55
+
+
+def test_stage_ahead_stands_in_where_flow_fails(tmp_path, monkeypatch):
+    """owner 2026-12-14: STAGE clips are drawn while Flow works; a shot Flow did not deliver takes its clip."""
+    import topic_video as tv
+    rows = [{"n": 1, "mode": "video", "narration": "a b c", "prompt": "p1", "asset": "scene_01.mp4", "hash": "h1"},
+            {"n": 2, "mode": "still", "narration": "d e f", "prompt": "p2", "asset": "scene_02.jpg", "hash": "h2"}]
+    have = set()
+    monkeypatch.setattr(tv, "cfg", lambda t: {"stage_on": True, "words_per_minute": 150, "stage_samples": 2})
+    monkeypatch.setattr(tv, "_rows", lambda t: ("", rows))
+    monkeypatch.setattr(tv, "_have", lambda meta, t, s: s["n"] in have)
+    monkeypatch.setattr(tv.fg, "_save_meta", lambda t, m: None)
+    def clip(shot, narr, secs, out, work, **k):
+        out.write_bytes(b"mp4"); return True
+    monkeypatch.setattr(tv.stg, "scene_clip", clip)
+    took = []
+    monkeypatch.setattr(tv, "_stage_take", lambda t, s, c, m: (took.append(s["n"]), have.add(s["n"]), True)[2])
+    st = tv._stage_ahead(tmp_path, {"scenes": [{}, {}]}, rows, {})
+    st["th"].join(5)
+    have.add(1)                      # Flow delivered shot 1, not shot 2
+    tv._stage_ahead_take(tmp_path, st, {})
+    assert took == [2]
+
+
+def test_explainer_node_timeout_kills_fast(tmp_path, monkeypatch):
+    """2026-12-14: a hung renderer held the build 30 min - a timeout now ends it at once (files, not pipes)."""
+    import time, subprocess, pytest, explainer as ex
+    js = tmp_path / "hang.mjs"
+    js.write_text("setTimeout(() => {}, 60000); console.log('working');", encoding="utf-8")
+    monkeypatch.setattr(ex, "RENDER", js)
+    t0 = time.time()
+    with pytest.raises(subprocess.TimeoutExpired):
+        ex._node([], timeout=2)
+    assert time.time() - t0 < 15

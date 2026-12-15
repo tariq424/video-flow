@@ -150,10 +150,11 @@ def credit(res):
     return f"Video: {src}" + (f", {lic}" if lic else "") + (f" ({res.get('page_url')})" if res.get("page_url") else "")
 
 
-def collect(batch, wait_s=480, every=30):
+def collect(batch, wait_s=480, every=30, got=None, stop=None):
     """Wait (at most wait_s) for Koda's answers to `batch` -> {n: (path, result)} of verified deliveries. Answers that
-    are not_found / error / unverifiable are logged and left out. Never raises."""
-    got, done = {}, set()
+    are not_found / error / unverifiable are logged and left out. Never raises. `got` (a dict) is filled as answers come,
+    and a set `stop` event ends the wait early - so a caller can run it beside other work and take what has come."""
+    got, done = ({} if got is None else got), set()
     if not batch:
         return got
     reqs = {int(k): v for k, v in (batch.get("requests") or {}).items()}
@@ -185,8 +186,14 @@ def collect(batch, wait_s=480, every=30):
         if len(done) == len(reqs):
             break
         left = wait_s - (time.time() - t0)
+        if stop is not None and stop.is_set():
+            log(f"Koda: {len(reqs) - len(done)} request(s) still open - the run did not wait for them")
+            break
         if left <= 0:
             log(f"Koda: {len(reqs) - len(done)} request(s) still open after {wait_s // 60} min - those scenes go on down the rungs")
             break
-        time.sleep(min(every, left))
+        if stop is not None:
+            stop.wait(min(every, left))
+        else:
+            time.sleep(min(every, left))
     return got
