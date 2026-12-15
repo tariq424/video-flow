@@ -17,6 +17,7 @@ const OUT_DIR = process.env.IMAGEBOT_DIR || 'F:\\ImageBot';
 const PORT = Number(process.env.GROK_CDP_PORT || 9333);
 const LOCK = path.join(OUT_DIR, '.imagebot.lock');
 const LOCK_STALE_MS = 10 * 60 * 1000;
+const APPROVAL_RE = /\bAllow once\b/i;
 const PATH_RE = /[A-Za-z]:\\ImageBot\\[^\r\n"'<>|*?]+?\.(?:jpe?g|png|webp)/gi;
 
 const t0 = Date.now();
@@ -70,11 +71,26 @@ async function main() {
   const grok = await import(pathToFileURL(path.join(BRIDGE, 'grok.mjs')).href);
   const since = Date.now();
   const r = await grok.exclusive(() => grok.sendMessage(prompt, { bot: 'ImageBot', waitSeconds: wait }));
-  const reply = (r.messages || []).filter(m => m.kind === 'bot').map(m => m.text).join('\n').trim();
-  const p = findPath(reply, since);
-  if (p) done({ ok: true, path: p, reply: reply.slice(0, 2000) });
+  const text = res => (res.messages || []).filter(m => m.kind === 'bot').map(m => m.text).join('\n').trim();
+  let reply = text(r), p = findPath(reply, since), asked = APPROVAL_RE.test(reply);
+  // The bridge calls a bot "done" whenever it pauses - after "Making it now." while Grok Imagine works, and when it
+  // stops to ask for approval ("Allow once" to copy the file to this PC). So keep reading until the path shows up or
+  // the time is up; stop early only when it is idle, not asking for approval, and its reply has not changed for 30 s.
+  let lastSig = reply, quietSince = Date.now();
+  while (!p && Date.now() < since + wait * 1000) {
+    await new Promise(res => setTimeout(res, 3000));
+    reply = text(await grok.waitForReply(r.afterIndex, 2000));
+    p = findPath(reply, since);
+    if (APPROVAL_RE.test(reply)) asked = true;
+    let st = {};
+    try { st = await grok.fullStatus(); } catch {}
+    if (reply !== lastSig || st.working || st.pending_approval) { lastSig = reply; quietSince = Date.now(); }
+    else if (Date.now() - quietSince > 30000) break;
+  }
+  if (p) done({ ok: true, path: p, reply: reply.slice(0, 2000), approved: asked });
   done({ reply: reply.slice(0, 2000),
-         reason: !r.done ? `no reply within ${wait} s (an "Allow once" approval may be waiting)`
+         reason: Date.now() >= since + wait * 1000 && asked ? `no reply within ${wait} s: an "Allow once" approval is waiting in Grok Bot`
+               : (!r.done || Date.now() >= since + wait * 1000) ? `no reply within ${wait} s`
                : reply ? 'no new F:\\ImageBot\\ file in the reply' : 'empty reply' });
 }
 
