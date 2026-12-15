@@ -365,3 +365,24 @@ def test_grok_rung_blocker_turns_it_off(tmp_path, monkeypatch):
     monkeypatch.setattr(vl, "GROK_OFF", None)
     monkeypatch.setattr(gp, "generate", lambda p: buf.getvalue())
     assert vl.grok_make({"visual": "x"}, tmp_path / "b.jpg") and (tmp_path / "b.jpg").is_file()
+
+
+def test_description_fits_youtube_limit_with_many_credits():
+    """2026-12-14: a 41-clip video's credits ran the description to 5.5k and YouTube refused the drop. The credits
+    must now fit beside the description and chapters, keeping every attribution-required line."""
+    import json as _json
+    import publish_meta as pm
+    stock = ["Video: Person %d on Pexels (https://www.pexels.com/video/some-long-descriptive-slug-%d/)" % (i, i)
+             for i in range(60)]
+    cc = ["Photo: Author %d, CC BY-SA 4.0, via Wikimedia Commons (https://commons.wikimedia.org/wiki/File:X%d.jpg)" % (i, i)
+          for i in range(5)]
+    credits = "\n".join(stock[:30] + cc + stock[30:])
+    units = [(i * 10.0, i * 10.0 + 10, "line %d" % i) for i in range(48)]
+    reply = _json.dumps(dict(title="T", description="d" * 900, tags=["a"], thumb_lines=["X"], thumb_accent=0,
+                             thumb_unit=0, chapters=[{"index": i * 6, "title": "Chapter %d" % i} for i in range(8)]))
+    meta = pm.make_meta("T", units, 480, credits, ask=lambda *a, **k: reply)
+    full = meta["description"] + pm.chapter_text(meta["chapters"])
+    assert len(full) <= 5000, len(full)
+    assert all(c in meta["description"] for c in cc)
+    assert "Plus more stock footage" in meta["description"]
+    assert pm.fit_credits("a\nb", 100) == "a\nb"
