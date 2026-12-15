@@ -30,6 +30,7 @@ import sys
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -306,6 +307,16 @@ def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, r
         note = PART_NOTE.format(k=k, n=len(parts), title=title, outline=outline, part=str(part.get("title") or ""),
                                 covers=str(part.get("covers") or ""), position=pos)
         p = _plan_once(ask_text + "\n\n" + note, _rules(c, explainer, ns, pw), ns, pw, label=f" part {k}/{len(parts)}")
+        if len(p["scenes"]) < 0.7 * ns:   # 2026-12-14: part 2 of 3 came back with 6 of 16 scenes and the video ran 2 min short
+            log(f"plan part {k}/{len(parts)}: only {len(p['scenes'])} of {ns} scenes - asking again for the whole part")
+            try:
+                p2 = _plan_once(ask_text + "\n\n" + note + f"\nYour last answer had only {len(p['scenes'])} scenes: write "
+                                f"all {ns} scenes (~{pw} narration words) for this part.", _rules(c, explainer, ns, pw), ns, pw,
+                                label=f" part {k}/{len(parts)} (again)")
+                if len(p2["scenes"]) > len(p["scenes"]):
+                    p = p2
+            except SystemExit:
+                pass   # the shorter part stands
         have = {str(r.get("name", "")).lower() for r in out["references"]}
         out["references"] += [r for r in p.get("references") or [] if str(r.get("name", "")).lower() not in have]
         out["scenes"] += p["scenes"]
@@ -552,7 +563,8 @@ def _chunks(narration, lo, hi):
         else:
             shots.append(x)
     if len(shots) > 1 and len(shots[-1].split()) < lo:
-        shots[-2] += " " + shots.pop()
+        tail = shots.pop()      # pop first: `shots[-2] += shots.pop()` stores to [-2] AFTER the pop (IndexError at 2)
+        shots[-1] += " " + tail
     return shots
 
 
@@ -561,17 +573,20 @@ def _clean_queries(v, fallback=""):
     return qs or ([fallback] if fallback else [])
 
 
+SPLIT_WORKERS = 6
+KODA_GRACE_S = 90   # after the AI rungs and Flow: how long Koda's late answers may still take
+
+
 def split_shots(p, wpm=150, lo=10, hi=28):
     """owner, 2026-12-12 ("sometimes all you do is zoom and pan on an image ... sometimes there is no match to narration"):
     one picture per SENTENCE-SIZED shot, not per scene. A scene longer than `hi` words is cut (in code, word for word) into
     shots of about lo-hi words. Every shot - a short scene is one shot - then gets its picture from DeepSeek (SPLIT: a long
     description, three searches, an avoid list, named people). Scenes with reference sheets or an explainer stay whole."""
-    out = []
-    for sc in p.get("scenes") or []:
+    def one(sc):   # one scene -> its shots (a DeepSeek call; scenes are independent, so they run side by side)
+        res = []
         words = len(str(sc.get("narration", "")).split())
         if sc.get("explainer") or sc.get("refs"):
-            out.append(sc)
-            continue
+            return [sc]
         parts = _chunks(sc.get("narration", ""), lo, hi) if words > hi else []
         if len(parts) < 2:
             parts = [_norm_words(sc.get("narration", ""))]
@@ -594,12 +609,11 @@ def split_shots(p, wpm=150, lo=10, hi=28):
                 log(f"  split: {str(e)[:80]}")
         if not pics:   # no pictures from DeepSeek: the scene as it was (one picture)
             log(f"  split: kept as one scene ({words} words): {sc['narration'][:60]}...")
-            out.append(sc)
-            continue
+            return [sc]
         for k, (x, pic) in enumerate(zip(parts, pics)):
             vis = " ".join(str(pic.get("visual") or "").split())
             qs = _clean_queries(pic.get("queries"), str(sc.get("stock") or ""))
-            out.append({"visual": vis[:900] if len(vis.split()) >= 6 else str(sc.get("visual")), "narration": x, "refs": [],
+            res.append({"visual": vis[:900] if len(vis.split()) >= 6 else str(sc.get("visual")), "narration": x, "refs": [],
                         "stock": qs[0] if qs else "", "queries": qs,
                         "avoid": " ".join(str(pic.get("avoid") or "").split())[:100],
                         "photo": str(pic.get("photo") or ""),
@@ -608,6 +622,14 @@ def split_shots(p, wpm=150, lo=10, hi=28):
                         "explainer": ""})
         if len(parts) > 1:
             log(f"  split: {words} words -> {len(parts)} shots ({', '.join(str(len(x.split())) for x in parts)} words)")
+        return res
+
+    # owner 2026-12-14 ("why is it so slow getting script"): 38 thinking-model calls one after another took ~13 min;
+    # SPLIT_WORKERS at a time keeps the order and cuts that to a few minutes
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=SPLIT_WORKERS) as ex:
+        out = [shot for shots in ex.map(one, p.get("scenes") or []) for shot in shots]
+    log(f"shots: {len(p.get('scenes') or [])} scenes -> {len(out)} shots in {time.time() - t0:.0f} s")
     p["scenes"] = out
     return p
 
@@ -677,6 +699,83 @@ def write_storyboard(text, target):
     return rows
 
 
+CHECKPOINT_HOURS = 48
+
+
+def _checkpoint_path(target):
+    return Path(target) / "topic_tmp" / "plan_checkpoint.json"
+
+
+def _checkpoint_save(target, key, p, final=None):
+    """owner, 2026-12-14 ("resume if possible rather than do the whole run again"): the researched, written and
+    proofread script is kept until the plan step finishes, so a crash after it costs nothing on the re-run."""
+    f = _checkpoint_path(target)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".part")
+    tmp.write_text(json.dumps({"key": key, "ts": time.time(), "plan": p, "final": final}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def _rendered_since(target, key, ts):
+    """A render of this topic and length was recorded after `ts` (renders/<id>/topic_plan.json): that run finished."""
+    for d in (Path(target) / "renders").glob("*/topic_plan.json"):
+        try:
+            if d.stat().st_mtime > ts:
+                r = json.loads(d.read_text(encoding="utf-8"))
+                if str(r.get("topic") or "").strip() == key["topic"] and float(r.get("minutes") or 0) == key["minutes"]:
+                    return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
+def _checkpoint_load(target, key):
+    """The saved state of a stopped run for the SAME topic, length and options (under 48 h old, no render of it since),
+    else None: {"plan": the written script before shots, "final": {"plan", "text", "video"} once the shots were made}."""
+    f = _checkpoint_path(target)
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ts = float(d.get("ts") or 0)
+    if d.get("key") != key or time.time() - ts > CHECKPOINT_HOURS * 3600 or not (d.get("plan") or {}).get("scenes"):
+        return None
+    if _rendered_since(target, key, ts):
+        return None
+    if not d.get("final"):
+        log(f"resume: reusing the script written {(time.time() - ts) / 60:.0f} min ago ({len(d['plan']['scenes'])} scenes)"
+            " - no new research or writing")
+    return d
+
+
+def _clip_tags(target, text):
+    """The picture step tags a shot [VIDEO] once it picks a clip for it (stock, Koda, STAGE, Flow). A resumed script
+    gets those tags back from the clips already in the workspace for the same prompt - without them the build showed
+    39 stock clips as their last frame (2026-12-14)."""
+    t = Path(target)
+    meta = fg._load_meta(t)
+    rows = fg.scene_plan(fg.parse_prompts_text(text))
+    paras = re.split(r"\n\s*\n", text.strip())
+    if len(paras) != len(rows):
+        return text
+    back = 0
+    for i, r in enumerate(rows):
+        rec = meta.get(f"scene_{r['n']:02d}.mp4") or {}
+        if (r["mode"] not in ("video", "explainer") and not paras[i].lstrip().startswith("[") and rec.get("prompt_hash") == r["hash"]
+                and (t / f"scene_{r['n']:02d}.mp4").is_file()):
+            paras[i] = "[VIDEO] " + paras[i].lstrip()
+            back += 1
+    if back:
+        log(f"resume: {back} shot(s) keep the clip the stopped run chose for them")
+    return "\n\n".join(paras) + "\n"
+
+
+def _untagged(text):
+    """The script's paragraphs without their leading render tags ([VIDEO], [STYLE:x], [STILL], [3D_ORBIT])."""
+    return [re.sub(r"^(\s*\[[A-Z0-9_]+(:[^\]]*)?\]\s*)+", "", para.strip())
+            for para in re.split(r"\n\s*\n", text.strip()) if para.strip()]
+
+
 def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", legal=False, clips=None):
     topic = Path(topic_file).read_text(encoding="utf-8").strip()
     if not topic:
@@ -692,17 +791,29 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
         log(f"your clips: looking at them ({clips})")
         oc.describe(clips)
         footage = oc.brief(clips)
-    p = polish(plan(topic, minutes, target, explainer, legal, footage))
-    if cfg(target).get("reference_looks", True):   # owner, 2026-12-13: shot prompts describe the real things from their photos
-        p["looks"] = rl.gather(p, ask)
-    p = apply_people(split_shots(p, cfg(target)["words_per_minute"]))
-    if clips:
-        p["own_clips"] = str(Path(clips).resolve())
-    text, video = script_from_plan(p, slots, explainer, _exp_cap(cfg(target)))
-    p["veo_scenes"] = [i + 1 for i in video]
-    p["explainer"] = explainer
-    p["explainer_scenes"] = [i + 1 for i, para in enumerate(text.strip().split("\n\n")) if para.startswith("[STYLE:")]
-    if p["explainer_scenes"]:
+    key = {"topic": topic, "minutes": float(minutes), "explainer": explainer, "legal": bool(legal), "clips": str(clips or "")}
+    ck = _checkpoint_load(target, key)
+    if ck and ck.get("final"):   # the stopped run had finished its script: the SAME shots and prompts, so every picture,
+        fin = ck["final"]        # clip and voice-over it made is still a match and is kept (owner, 2026-12-14)
+        p, text, video = fin["plan"], fin["text"], fin["video"]
+        text = _clip_tags(target, text)   # the clips the stopped run chose stay clips
+        log(f"resume: the stopped run's finished script and shot prompts are reused ({len(p['scenes'])} shots) - "
+            "pictures, clips and narration it already made are kept")
+    else:
+        p = ck["plan"] if ck else None
+        if p is None:
+            p = polish(plan(topic, minutes, target, explainer, legal, footage))
+            if cfg(target).get("reference_looks", True):   # owner, 2026-12-13: shot prompts describe the real things from their photos
+                p["looks"] = rl.gather(p, ask)
+            _checkpoint_save(target, key, p)
+        p = apply_people(split_shots(p, cfg(target)["words_per_minute"]))
+        if clips:
+            p["own_clips"] = str(Path(clips).resolve())
+        text, video = script_from_plan(p, slots, explainer, _exp_cap(cfg(target)))
+        p["veo_scenes"] = [i + 1 for i in video]
+        p["explainer"] = explainer
+        p["explainer_scenes"] = [i + 1 for i, para in enumerate(text.strip().split("\n\n")) if para.startswith("[STYLE:")]
+    if p.get("explainer_scenes"):
         log(f"3D explainer scene(s): {', '.join(map(str, p['explainer_scenes']))}")
     t = Path(target)
     slug = _slug(p.get("title") or topic)
@@ -710,6 +821,9 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
     (t / "flow_prompts.txt").write_text(text, encoding="utf-8")
     (t / "topic_plan.json").write_text(json.dumps(p, indent=1, ensure_ascii=False), encoding="utf-8")
     rows = write_storyboard(text, t)
+    if not (ck and ck.get("final")):   # kept until a render of this topic exists, so a crash in pictures, voice-over or
+        _checkpoint_save(t, key, (ck or {}).get("plan") or p,   # build re-runs into the same script and keeps its media
+                         final={"plan": p, "text": text, "video": list(video)})
     words = sum(len(s["narration"].split()) for s in rows)
     log(f"script: {len(rows)} scenes, {words} narration words (~{words / cfg(t)['words_per_minute']:.1f} min), "
         f"{len(video)} Veo candidate(s), {len(p.get('references') or [])} reference sheet(s) -> episode_{slug}.txt")
@@ -1108,11 +1222,74 @@ def _stage(t, p, s, sc, meta):
     if not stg.scene_clip(sc.get("shot") or sc.get("visual") or s["prompt"], s["narration"], secs, out, t / "topic_tmp",
                           title=p.get("title", ""), ask=ask, samples=int(cfg(t).get("stage_samples", 24))):
         return False
+    return _stage_take(t, s, out, meta)
+
+
+def _stage_take(t, s, clip, meta):
+    """A rendered STAGE clip becomes shot s's [VIDEO] clip."""
+    n = s["n"]
     if s["mode"] != "video":
         _set_video_tag(t, n, True)
     _, rows_now = _rows(t)
     sv = next(r for r in rows_now if r["n"] == n)
-    return fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, out.read_bytes(), "stage")
+    return fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, Path(clip).read_bytes(), "stage")
+
+
+def _stage_ahead(t, p, flow_rows, meta):
+    """owner 2026-12-14 ("if flow fails to deliver, do local render ... with .js like stage or three.js. don't pend"):
+    while Flow works, a background thread draws a STAGE clip (three.js, stage_scene) for each shot sent to Flow, into
+    topic_tmp/stage_ahead. A shot Flow delivers first is skipped. -> the state for _stage_ahead_take."""
+    st = {"dir": Path(t) / "topic_tmp" / "stage_ahead", "made": {}, "th": None}
+    if not cfg(t).get("stage_on", True) or not flow_rows:
+        return st
+    st["dir"].mkdir(parents=True, exist_ok=True)
+    rows = [s for s in flow_rows if s["mode"] != "explainer"]
+
+    def run():
+        for s in rows:
+            if _have(meta, t, s):
+                continue
+            sc = dict(p["scenes"][s["n"] - 1]) if s["n"] - 1 < len(p["scenes"]) else {}
+            secs = len(s["narration"].split()) * 60.0 / float(cfg(t)["words_per_minute"])
+            out = st["dir"] / f"scene_{s['n']:02d}.mp4"
+            try:
+                if stg.scene_clip(sc.get("shot") or sc.get("visual") or s["prompt"], s["narration"], secs, out,
+                                  Path(t) / "topic_tmp", title=p.get("title", ""), ask=ask,
+                                  samples=int(cfg(t).get("stage_samples", 24))):
+                    st["made"][s["n"]] = out
+                    log(f"[{s['n']:02d}] STAGE clip drawn while Flow works (stand-in if Flow does not deliver)")
+            except Exception as e:
+                log(f"[{s['n']:02d}] STAGE ahead failed: {str(e)[:100]}")
+    st["th"] = threading.Thread(target=run, name="stage-ahead", daemon=True)
+    st["th"].start()
+    log(f"STAGE: drawing {len(rows)} local stand-in clip(s) beside Flow")
+    return st
+
+
+def _stage_ahead_take(t, st, meta):
+    """After Flow: every shot it did not deliver takes its STAGE clip (the thread finishes only the ones still needed)."""
+    if not st.get("th"):
+        return
+    text, rows = _rows(t)
+    need = {s["n"] for s in rows if not _have(meta, t, s)}
+    if need - set(st["made"]):
+        st["th"].join()   # what it still draws is exactly the stand-ins this video needs
+    used = 0
+    for n, clip in sorted(st["made"].items()):
+        text, rows = _rows(t)
+        s = next((r for r in rows if r["n"] == n), None)
+        if s and not _have(meta, t, s) and Path(clip).is_file() and _stage_take(t, s, clip, meta):
+            used += 1
+            log(f"[{n:02d}] Flow did not deliver - its local STAGE clip is used")
+    fg._save_meta(t, meta)
+    if st["made"]:
+        log(f"STAGE: {used} of {len(st['made'])} stand-in clip(s) used")
+
+
+def _card_still(out, n):
+    """The very last net for an empty shot: a lit, never-black gradient frame (cards.py), so the run always finishes."""
+    import cards
+    cards._lift(cards._lit_gradient(seed=n)).convert("RGB").save(out, "JPEG", quality=90)
 
 
 def _stylized(t, s, sc, real, meta):
@@ -1511,6 +1688,7 @@ def cmd_visuals(target):
     # search could fill - mostly footage of the named people, a few others - and the factory waits for its answers once.
     # 2026-12-13 ("speed up"): the scenes NOT sent to Koda go down the AI rungs WHILE Koda works, and only 2 scenes
     # without people are sent (its clips for those were rejected in every run so far).
+    koda = {}
     if pending and not p.get("legal") and int(cfg(t).get("koda_wait_min", 8)) > 0:
         import koda_exchange as kx
         people_n = [x for x in pending if x[2].get("people")]
@@ -1531,15 +1709,33 @@ def cmd_visuals(target):
         if batch:
             (t / "koda_batch.json").write_text(json.dumps(batch, indent=1), encoding="utf-8")
             asked_n = {int(k) for k in batch["requests"]}
-            ai_batch([x for x in pending if x[0] not in asked_n])
-            fg._save_meta(t, meta)
-            pending = [x for x in pending if x[0] in asked_n]
-            got = kx.collect(batch, wait_s=max(60, int(int(cfg(t).get("koda_wait_min", 8)) * 60 - (time.time() - t_sent))))
-            left = []
-            with vl.vision_session("Koda clips"):
-                for n, sc, real in pending:
+            # owner 2026-12-14 ("for media don't pend if unsuccessful, try the next rung"): Koda is asked, but nothing
+            # waits for it - every shot goes down the AI rungs now, Koda's answers are collected beside Flow and the HD
+            # downloads, and a fitting Koda clip then REPLACES the AI picture of its shot
+            koda["got"], koda["stop"] = {}, threading.Event()
+            koda["asked"] = [x for x in pending if x[0] in asked_n]
+            koda["th"] = threading.Thread(target=kx.collect, name="koda-collect", daemon=True,
+                                          args=(batch, max(60, int(int(cfg(t).get("koda_wait_min", 8)) * 60 - (time.time() - t_sent)))),
+                                          kwargs={"got": koda["got"], "stop": koda["stop"]})
+            koda["th"].start()
+            log(f"Koda: asked for {len(asked_n)} shot(s) - not waiting; they get AI pictures now, and a fitting Koda clip replaces one later")
+
+    ai_batch(pending)
+    fg._save_meta(t, meta)
+
+    def koda_take():   # the Koda answers that came while the rest ran (a short grace, never the full wait)
+        if not koda.get("th"):
+            return
+        koda["th"].join(KODA_GRACE_S)
+        koda["stop"].set()
+        koda["th"].join(30)
+        got = dict(koda["got"])
+        if not got:
+            log("Koda: no fitting answer in time - the AI pictures stand")
+            return
+        with vl.vision_session("Koda clips"):
+                for n, sc, real in koda["asked"]:
                     if n not in got:
-                        left.append((n, sc, real))
                         continue
                     path, res = got[n]
                     fr = tmp / "koda_check.jpg"
@@ -1552,7 +1748,6 @@ def cmd_visuals(target):
                         ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
                     log(f"[{n:02d}] Koda's clip: {why}")
                     if not ok:
-                        left.append((n, sc, real))
                         continue
                     text = _set_video_tag(t, n, True)
                     text, rows_now = _rows(t)
@@ -1562,11 +1757,8 @@ def cmd_visuals(target):
                     meta[sv["asset"]]["credit"] = kx.credit(res)
                     meta[sv["asset"]]["via"] = "koda"
                     credits.append(kx.credit(res))
-            pending = left
-            fg._save_meta(t, meta)
-
-    ai_batch(pending)
-    fg._save_meta(t, meta)
+                    log(f"[{n:02d}] Koda's clip replaces the AI picture")
+        fg._save_meta(t, meta)
 
     made_video = 0
     if flow_n and os.environ.get("TOPIC_NO_FLOW"):
@@ -1575,6 +1767,7 @@ def cmd_visuals(target):
         text, rows = _rows(t)
         flow_rows = [s for s in rows if s["n"] in flow_n]
         log(f"Flow: {len(flow_rows)} scene(s) of {len(rows)} ({sum(1 for s in flow_rows if s['mode'] == 'video')} Veo)")
+        ahead_stage = _stage_ahead(t, p, flow_rows, meta)   # owner 2026-12-14: drawn locally WHILE Flow works
         try:
             made_video = reuse_last_project(t, p, flow_rows, meta)
             fg._save_meta(t, meta)   # keep what was taken even if the next step fails
@@ -1585,11 +1778,15 @@ def cmd_visuals(target):
             log("FLOW STOPPED - " + str(e))
         except fa.Blocker as e:
             log("FLOW STOPPED - " + str(e))
+        except Exception as e:   # any other Flow failure: the local STAGE clips stand in, the run goes on
+            log(f"FLOW FAILED - {type(e).__name__}: {str(e)[:160]} - local STAGE clips stand in")
         veo_add(t, made_video)
         fg._save_meta(t, meta)
+        _stage_ahead_take(t, ahead_stage, meta)
     else:
         log("Flow: not needed for this video")
 
+    koda_take()
     # anything still missing: a [VIDEO] scene without a clip becomes a still; every missing still gets Cloudflare
     text, rows = _rows(t)
     for s in rows:
@@ -1615,16 +1812,42 @@ def cmd_visuals(target):
             sc.update(narration=s["narration"], visual=s["prompt"])
             vl.TRACE = ladder.setdefault(s["n"], {"tried": []})["tried"]
             _stylized(t, s, sc, sc, meta)
-    for s in rows:
-        if not _have(meta, t, s):
+    # owner 2026-12-14 ("keep trying till success"): the last rungs go round again (a busy or failing service often
+    # answers a minute later) and the very last net is a lit card, so a shot is never left empty and the run never stops
+    for rnd in range(3):
+        miss = [s for s in rows if not _have(meta, t, s)]
+        if not miss:
+            break
+        if rnd:
+            log(f"pictures: {len(miss)} shot(s) still empty - the last rungs again (round {rnd + 1} of 3)")
+            time.sleep(20)
+        for s in miss:
             try:
                 vl.cloudflare_still(s["prompt"], t / s["asset"], acct)
                 meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "cloudflare-unchecked", "ts": now()}
                 log(f"[{s['n']:02d}] stand-in Cloudflare still (unchecked)")
+                continue
             except Exception as e:
                 log(f"[{s['n']:02d}] stand-in failed: {str(e)[:100]}")
+            if rnd and s["asset"].endswith(".jpg"):
+                sc = dict(p["scenes"][s["n"] - 1]) if s["n"] - 1 < len(p["scenes"]) else {}
+                sc.update(narration=s["narration"], visual=s["prompt"])
+                _stylized(t, s, sc, sc, meta)
+    for s in rows:
+        if not _have(meta, t, s) and s["asset"].endswith(".jpg"):
+            _card_still(t / s["asset"], s["n"])
+            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "card", "ts": now()}
+            log(f"[{s['n']:02d}] every rung failed - a lit card stands in (listed for review)")
     fg._save_meta(t, meta)
     hd_th.join(900)
+    for s in rows:   # a clip whose last frame never came out (the build needs it as scene_NN.jpg): pull it again now
+        still = t / f"scene_{s['n']:02d}.jpg"
+        if s["asset"].endswith(".mp4") and (t / s["asset"]).is_file() and not still.is_file():
+            ok = fg._last_frame(t / s["asset"], still)
+            if ok:
+                meta[still.name] = {"prompt_hash": s["hash"], "source": "video-frame", "ts": now()}
+            log(f"[{s['n']:02d}] last frame of the clip " + ("pulled again" if ok else "still not readable"))
+    fg._save_meta(t, meta)
     rows = write_storyboard(text, t)
     for s in rows:   # which rung fired for each beat (Flow and the stand-in included)
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
@@ -1640,7 +1863,8 @@ def cmd_visuals(target):
     log(f"visuals by source: {by_src}; Veo clips made: {made_video} (today {veo_today(t)[0]} of {daily})")
     # review VF-R03 (2026-12-14): a picture no judge passed is never silently "done" - the unchecked stand-in, and a
     # STAGE scene (it is checked for drawing something, not for showing the right thing), are listed for review
-    unchecked = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit"}
+    unchecked = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit",
+                 "card": "every picture rung failed - a plain lit card"}
     review = [{"scene": s["n"], "source": (meta.get(s["asset"]) or {}).get("source"),
                "why": unchecked[(meta.get(s["asset"]) or {}).get("source")]}
               for s in rows if (meta.get(s["asset"]) or {}).get("source") in unchecked]

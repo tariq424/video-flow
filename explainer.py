@@ -15,6 +15,7 @@ The visual prompt of a tagged scene stays an ordinary photo prompt, so a scene w
 its tag and gets a photo like any other scene.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -124,12 +125,44 @@ def fill(style, narration, visual="", title="", log=print):
 
 
 def _node(args, timeout):
+    """Run the kit's renderer. Output goes to files, not pipes (a hung headless Chrome holding a pipe kept the build
+    waiting 30 min, 2026-12-14), and on a timeout the WHOLE process tree is killed."""
+    import tempfile
     cmd = ["node", str(RENDER)] + [str(a) for a in args]
-    r = subprocess.run(cmd, cwd=str(KIT), capture_output=True, text=True, timeout=timeout)
-    tail = (r.stdout + r.stderr).strip().splitlines()[-6:]
-    if r.returncode != 0 or "RENDER_DONE" not in r.stdout:
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
+        proc = subprocess.Popen(cmd, cwd=str(KIT), stdout=out, stderr=subprocess.STDOUT, text=True)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            out.seek(0)
+            raise subprocess.TimeoutExpired(cmd, timeout, output=out.read()[-2000:])
+        out.seek(0)
+        text = out.read()
+    tail = text.strip().splitlines()[-6:]
+    if proc.returncode != 0 or "RENDER_DONE" not in text:
         raise RuntimeError("explainer render failed: " + " | ".join(tail)[-400:])
     return tail
+
+
+def _kill_tree(proc):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=30)
+        else:
+            proc.kill()
+        proc.wait(timeout=30)
+    except Exception:
+        pass
+
+
+def _clip_secs(mp4):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(mp4)],
+                           capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip() or 0)
+    except Exception:
+        return 0.0
 
 
 def _gpu(desc, log):
@@ -188,9 +221,22 @@ def render_clip(target, n, duration, log=print):
     tmp.write_text(json.dumps(rec["data"], ensure_ascii=False), encoding="utf-8")
     mp4, wav = t / f"explainer_{n:02d}.mp4", t / f"explainer_{n:02d}.wav"
     t0 = time.time()
+    for old in (mp4, wav):
+        old.unlink(missing_ok=True)   # a clip left from an earlier run must not pass for this one
+    # a clip takes about 5x its length (50-77 s for 12-13 s); 2026-12-14 a hang held the build 30 min, so the limit
+    # follows the clip's length, and a clip that WAS written whole before a hang is used
+    limit = max(240, int(duration * 20))
     with _gpu(f"explainer clip, scene {n}", log):
-        _node(["--style", STYLES[style]["tpl"], "--data", tmp, "--duration", f"{duration:.3f}", "--vo",
-               "--video", mp4, "--silent", "--sfx", wav], timeout=1800)
+        try:
+            _node(["--style", STYLES[style]["tpl"], "--data", tmp, "--duration", f"{duration:.3f}", "--vo",
+                   "--video", mp4, "--silent", "--sfx", wav], timeout=limit)
+        except subprocess.TimeoutExpired:
+            if not (mp4.is_file() and _clip_secs(mp4) >= duration - 0.5):
+                raise
+            log(f"scene {n:02d}: the renderer hung after writing the clip - the clip is whole and is used")
+            if not wav.is_file():   # its sound effects never came: silence of the same length
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                                "-t", f"{duration:.3f}", str(wav)], capture_output=True, timeout=60)
     log(f"scene {n:02d}: {STYLES[style]['label']} explainer rendered ({duration:.1f}s) in {time.time() - t0:.0f}s")
     return mp4, wav
 

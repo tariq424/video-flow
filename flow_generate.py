@@ -334,10 +334,16 @@ def _todo_for(prompts, target):
 def _last_frame(mp4, jpg):
     """Last frame of a clip as a still (the build continues the shot from it
     when the clip is shorter than its narration slot)."""
-    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-sseof", "-0.2",
-                        "-i", str(mp4), "-frames:v", "1", "-q:v", "2", str(jpg)],
-                       capture_output=True, text=True)
-    return r.returncode == 0 and Path(jpg).is_file()
+    # 2026-12-14: on some stock files the frame 0.2 s before the end decodes to nothing (the build then stopped for want
+    # of scene_NN.jpg) - step back further until a frame comes out; full-range pixels so the JPEG encoder always opens
+    for back in ("0.2", "1", "2", "4"):
+        Path(jpg).unlink(missing_ok=True)
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-sseof", "-" + back, "-i", str(mp4),
+                            "-vf", "scale=out_range=full,format=yuvj420p", "-frames:v", "1", "-q:v", "2", str(jpg)],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and Path(jpg).is_file() and Path(jpg).stat().st_size > 0:
+            return True
+    return False
 
 
 def _save_asset(target_path, meta, t, data, source):
