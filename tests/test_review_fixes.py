@@ -404,6 +404,7 @@ def test_imagebot_rung_mocks_cli(tmp_path, monkeypatch):
         assert cmd[0] == vl.NODE and cmd[1].endswith("imagebot_request.mjs") and "--prompt-file" in cmd
         prompt = open(cmd[cmd.index("--prompt-file") + 1], encoding="utf-8").read()
         assert "16:9" in prompt and "Do not show the face of any real, named person" in prompt
+        assert "Save it to" not in prompt and "A founder at a whiteboard" in prompt
         return _sp.CompletedProcess(cmd, 0, stdout=_json.dumps(replies.pop(0)) + "\n", stderr="")
     monkeypatch.setattr(vl.subprocess, "run", fake_run)
     monkeypatch.setattr(vl, "IMAGEBOT_OFF", None)
@@ -418,9 +419,9 @@ def test_imagebot_rung_mocks_cli(tmp_path, monkeypatch):
     assert im.getpixel((5, 540))[0] < 150   # the dimmed blurred fill at the side, not a stretched picture
     assert im.getpixel((960, 540))[0] > 180
 
-    replies.append({"ok": False, "reason": "no new F:\\ImageBot\\ file in the reply"})
+    replies.append({"ok": False, "reason": "the reply has no picture"})
     assert not vl.imagebot_make(scene, tmp_path / "s02.jpg") and vl.IMAGEBOT_OFF is None
-    replies.extend([{"ok": False, "reason": "no reply within 170 s (an \"Allow once\" approval may be waiting)"}] * 2)
+    replies.extend([{"ok": False, "reason": "no picture within 170 s"}] * 2)
     assert not vl.imagebot_make(scene, tmp_path / "s03.jpg") and vl.IMAGEBOT_OFF is None
     assert not vl.imagebot_make(scene, tmp_path / "s04.jpg") and vl.IMAGEBOT_OFF   # two timeouts in a row: off
     assert not vl.imagebot_make(scene, tmp_path / "s05.jpg") and not replies        # and no further CLI call
@@ -430,20 +431,39 @@ def test_imagebot_rung_mocks_cli(tmp_path, monkeypatch):
     assert not vl.imagebot_make(scene, tmp_path / "s06.jpg") and "debug port" in vl.IMAGEBOT_OFF
 
 
-def test_imagebot_cli_reads_only_a_fresh_path(tmp_path):
-    """The Node CLI's reply parsing: the LAST F:\\ImageBot\\ path that exists and is newer than the request."""
+def test_imagebot_prompt_reaches_the_cli_unchanged(tmp_path, monkeypatch):
+    """2026-12-15: the prompt travels in a UTF-8 file, never argv - hyphens, quotes, apostrophes, & | < > and a newline
+    reach the CLI (the real tools/imagebot_request.mjs, here running a stand-in bridge) byte for byte."""
     import shutil
-    import subprocess as _sp
     import visual_ladder as vl
     node = shutil.which("node") or vl.NODE
-    js = ("import { findPath } from %s;\n"
-          "const ex = p => p !== 'F:\\\\ImageBot\\\\gone.jpg';\n"
-          "const mt = p => p.endsWith('old.jpg') ? 0 : 5000;\n"
-          "console.log(findPath('Saved:\\nF:\\\\ImageBot\\\\old.jpg\\nF:\\\\ImageBot\\\\new apple.jpg\\nbye', 4000, ex, mt));\n"
-          "console.log(findPath('F:\\\\ImageBot\\\\gone.jpg', 0, ex, mt) === '' ? 'none' : 'bad');\n"
-          "console.log(findPath('F:\\\\ImageBot\\\\old.jpg', 4000, ex, mt) === '' ? 'stale' : 'bad');\n"
-          % repr(vl.IMAGEBOT_CLI.as_uri()))
-    f = tmp_path / "t.mjs"
-    f.write_text(js, encoding="utf-8")
-    out = _sp.run([node, str(f)], capture_output=True, text=True, timeout=60).stdout.splitlines()
-    assert out == ["F:\\ImageBot\\new apple.jpg", "none", "stale"], out
+    monkeypatch.setattr(vl, "NODE", node)
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    (bridge / "imagebot_request.mjs").write_text(
+        "import fs from 'node:fs';\n"
+        "export async function cli() {\n"
+        "  const pf = process.argv[process.argv.indexOf('--prompt-file') + 1];\n"
+        "  const sent = fs.readFileSync(pf, 'utf8');\n"
+        "  fs.writeSync(1, 'noise\\n' + JSON.stringify({ ok: false, reason: 'stand-in', sent }) + '\\n');\n"
+        "}\n", encoding="utf-8")
+    monkeypatch.setenv("GROK_BRIDGE_DIR", str(bridge))
+    prompt = ("A pilot's view - \"climb\" & bank <left> | 50% throttle, it's 5 o'clock\n"
+              "second line: don't stop - 'quoted' \u2014 caf\u00e9")
+    res = vl.imagebot_request(prompt, wait_s=20)
+    assert res.get("sent") == prompt, res
+
+    built = vl.imagebot_prompt({"visual": 'The Wright Flyer\'s wing - "warped" by hand', "people": []})
+    assert 'The Wright Flyer\'s wing - "warped" by hand' in built and "F:\\ImageBot" not in built
+
+
+def test_imagebot_skips_an_empty_or_placeholder_visual(monkeypatch):
+    """A shot with no real description is never sent to ImageBot (Studio's "...photorealistic: a beat" prompts); it
+    climbs to the next rung, and the rung stays on."""
+    import visual_ladder as vl
+    calls = []
+    monkeypatch.setattr(vl, "imagebot_request", lambda p, *a, **k: calls.append(p) or {"ok": False, "reason": "x"})
+    monkeypatch.setattr(vl, "IMAGEBOT_OFF", None)
+    for visual in ("", "   ", None, "a beat", "beat 3"):
+        assert not vl.imagebot_make({"visual": visual, "narration": "x"}, "unused.jpg")
+    assert calls == [] and vl.IMAGEBOT_OFF is None
