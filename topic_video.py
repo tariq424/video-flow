@@ -46,7 +46,8 @@ import reference_looks as rl      # noqa: E402
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
             "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
-            "max_explainers": None}   # owner 2026-12-14: no cap on 3D scenes (None = every scene that fits; 0 = off)
+            "max_explainers": None,   # owner 2026-12-14: no cap on 3D scenes (None = every scene that fits; 0 = off)
+            "imagebot_enabled": True, "imagebot_max": 6}   # owner 2026-12-15: ImageBot rung after grok, per-video cap
 REF_PREFIX = "REF "
 
 
@@ -1681,6 +1682,19 @@ def cmd_visuals(target):
                 part = stage / f"scene_{n:02d}_grok.jpg"
                 made.append(promote((n, sc, None), part if vl.grok_make(sc, part) else None))
             left = check_all(made, "grok", "grok")
+        c = cfg(t)
+        if left and c.get("imagebot_enabled", True) and not vl.IMAGEBOT_OFF and int(c.get("imagebot_max") or 0) > 0:
+            # ImageBot (owner 2026-12-15): Grok Bot's ImageBot through the local bridge - one at a time (one app window),
+            # at most imagebot_max shots per video, each cut at ~3 min; a miss climbs on like any other rung
+            cap = int(c.get("imagebot_max") or 0)
+            log(f"AI stills: ImageBot for {min(cap, len(left))} of {len(left)} scene(s) ...")
+            made = []
+            for i, (n, sc, _) in enumerate(left):
+                vl.TRACE = ladder[n]["tried"]
+                part = stage / f"scene_{n:02d}_imagebot.jpg"
+                ok = i < cap and not vl.IMAGEBOT_OFF and vl.imagebot_make(sc, part)
+                made.append(promote((n, sc, None), part if ok else None))
+            left = check_all(made, "imagebot", "imagebot")
         for n, sc, real in left:
             s = srow[n]
             vl.TRACE = ladder[n]["tried"]

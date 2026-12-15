@@ -386,3 +386,64 @@ def test_description_fits_youtube_limit_with_many_credits():
     assert all(c in meta["description"] for c in cc)
     assert "Plus more stock footage" in meta["description"]
     assert pm.fit_credits("a\nb", 100) == "a\nb"
+
+
+def test_imagebot_rung_mocks_cli(tmp_path, monkeypatch):
+    """2026-12-15: the imagebot rung asks tools/imagebot_request.mjs (mocked here) and fits the picture like grok; a
+    timeout or a missing file is a normal climb, two timeouts turn it off for the run, a closed port turns it off now."""
+    import json as _json
+    import subprocess as _sp
+    from PIL import Image
+    import visual_ladder as vl
+    src = tmp_path / "ImageBot" / "upright.png"
+    src.parent.mkdir()
+    Image.new("RGB", (768, 1024), (200, 30, 30)).save(src)   # a portrait: shown whole over a blurred fill
+    replies = []
+
+    def fake_run(cmd, **kw):
+        assert cmd[0] == vl.NODE and cmd[1].endswith("imagebot_request.mjs") and "--prompt-file" in cmd
+        prompt = open(cmd[cmd.index("--prompt-file") + 1], encoding="utf-8").read()
+        assert "16:9" in prompt and "Do not show the face of any real, named person" in prompt
+        return _sp.CompletedProcess(cmd, 0, stdout=_json.dumps(replies.pop(0)) + "\n", stderr="")
+    monkeypatch.setattr(vl.subprocess, "run", fake_run)
+    monkeypatch.setattr(vl, "IMAGEBOT_OFF", None)
+    monkeypatch.setattr(vl, "_IMAGEBOT_MISSES", [0])
+    scene = {"visual": "A founder at a whiteboard", "people": ["Sam Altman"], "narration": "x"}
+
+    replies.append({"ok": True, "path": str(src), "reply": str(src), "secs": 41.0})
+    out = tmp_path / "s01.jpg"
+    assert vl.imagebot_make(scene, out)
+    im = Image.open(out)
+    assert im.size == (1920, 1080)
+    assert im.getpixel((5, 540))[0] < 150   # the dimmed blurred fill at the side, not a stretched picture
+    assert im.getpixel((960, 540))[0] > 180
+
+    replies.append({"ok": False, "reason": "no new F:\\ImageBot\\ file in the reply"})
+    assert not vl.imagebot_make(scene, tmp_path / "s02.jpg") and vl.IMAGEBOT_OFF is None
+    replies.extend([{"ok": False, "reason": "no reply within 170 s (an \"Allow once\" approval may be waiting)"}] * 2)
+    assert not vl.imagebot_make(scene, tmp_path / "s03.jpg") and vl.IMAGEBOT_OFF is None
+    assert not vl.imagebot_make(scene, tmp_path / "s04.jpg") and vl.IMAGEBOT_OFF   # two timeouts in a row: off
+    assert not vl.imagebot_make(scene, tmp_path / "s05.jpg") and not replies        # and no further CLI call
+
+    monkeypatch.setattr(vl, "IMAGEBOT_OFF", None)
+    replies.append({"ok": False, "reason": "Grok Bot is not running with its debug port (9333); not restarting it"})
+    assert not vl.imagebot_make(scene, tmp_path / "s06.jpg") and "debug port" in vl.IMAGEBOT_OFF
+
+
+def test_imagebot_cli_reads_only_a_fresh_path(tmp_path):
+    """The Node CLI's reply parsing: the LAST F:\\ImageBot\\ path that exists and is newer than the request."""
+    import shutil
+    import subprocess as _sp
+    import visual_ladder as vl
+    node = shutil.which("node") or vl.NODE
+    js = ("import { findPath } from %s;\n"
+          "const ex = p => p !== 'F:\\\\ImageBot\\\\gone.jpg';\n"
+          "const mt = p => p.endsWith('old.jpg') ? 0 : 5000;\n"
+          "console.log(findPath('Saved:\\nF:\\\\ImageBot\\\\old.jpg\\nF:\\\\ImageBot\\\\new apple.jpg\\nbye', 4000, ex, mt));\n"
+          "console.log(findPath('F:\\\\ImageBot\\\\gone.jpg', 0, ex, mt) === '' ? 'none' : 'bad');\n"
+          "console.log(findPath('F:\\\\ImageBot\\\\old.jpg', 4000, ex, mt) === '' ? 'stale' : 'bad');\n"
+          % repr(vl.IMAGEBOT_CLI.as_uri()))
+    f = tmp_path / "t.mjs"
+    f.write_text(js, encoding="utf-8")
+    out = _sp.run([node, str(f)], capture_output=True, text=True, timeout=60).stdout.splitlines()
+    assert out == ["F:\\ImageBot\\new apple.jpg", "none", "stale"], out
