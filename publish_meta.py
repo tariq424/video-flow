@@ -61,6 +61,45 @@ def _clean(text):
     return re.sub(r"[ \t]{2,}", " ", text).strip()
 
 
+DESC_LIMIT = 5000   # YouTube: description PLUS the chapter list the publisher appends
+FREE_STOCK = re.compile(r"(?i)\b(pexels|pixabay)\b")
+
+
+def chapter_text(chapters):
+    return "\n\n" + "\n".join("%d:%02d %s" % (c["seconds"] // 60, c["seconds"] % 60, c["title"]) for c in chapters) \
+        if chapters else ""
+
+
+def fit_credits(credits, budget):
+    """The credits, cut to fit `budget` characters. Lines that need attribution (CC photos, Wikimedia, Openverse ...)
+    are kept first, in order; Pexels/Pixabay lines (no attribution required) fill what room is left, and the rest are
+    summed up in one closing line."""
+    lines = [x for x in (credits or "").strip().splitlines()]
+    text = "\n".join(lines)
+    if len(text) <= budget:
+        return text
+    keep = [i for i, x in enumerate(lines) if x.strip() and not FREE_STOCK.search(x)]
+    free = [i for i, x in enumerate(lines) if x.strip() and FREE_STOCK.search(x)]
+    note = "Plus more stock footage from Pexels and Pixabay."
+    chosen, size = set(), len(note) + 1
+    for i in keep + free:
+        if size + len(lines[i]) + 1 > budget:
+            if i in keep:
+                continue
+            break
+        chosen.add(i)
+        size += len(lines[i]) + 1
+    out = [lines[i] for i in range(len(lines)) if i in chosen or (not lines[i].strip() and out_ok(lines, i, chosen))]
+    if len(chosen) < len(keep) + len(free):
+        out.append(note)
+    return "\n".join(out).strip()[:budget]
+
+
+def out_ok(lines, i, chosen):
+    """keep a blank or heading line only when a chosen line follows it"""
+    return any(j in chosen for j in range(i + 1, min(i + 3, len(lines))))
+
+
 def check_chapters(chapters, duration):
     """YouTube's chapter rules -> a valid list or []."""
     out = []
@@ -102,8 +141,6 @@ def make_meta(working_title, units, duration, credits="", kind="explainer", ask=
         raise RuntimeError("DeepSeek did not return the metadata")
     title = _clean(meta.get("title"))[:100] or _clean(working_title)[:100]
     desc = _clean(meta.get("description"))[:3500]
-    if credits.strip():
-        desc += "\n\n" + credits.strip()
     tags, seen = [], set()
     for t in meta.get("tags") or []:
         t = _clean(t).replace(",", " ").replace("#", "").strip()[:60]
@@ -129,7 +166,13 @@ def make_meta(working_title, units, duration, credits="", kind="explainer", ask=
         unit = max(0, min(len(units) - 1, int(meta.get("thumb_unit") or 0)))
     except (TypeError, ValueError):
         unit = 0
-    return dict(title=title, description=desc, tags=tags[:15], chapters=check_chapters(chapters, duration),
+    chapters = check_chapters(chapters, duration)
+    if credits.strip():   # the credits get the room the description and chapters leave (a 41-clip video ran 5.5k)
+        room = DESC_LIMIT - len(desc) - len(chapter_text(chapters)) - 2 - 40
+        fitted = fit_credits(credits, room) if room > 0 else ""
+        if fitted:
+            desc += "\n\n" + fitted
+    return dict(title=title, description=desc, tags=tags[:15], chapters=chapters,
                 thumb_lines=tl, thumb_accent=acc, thumb_unit=unit)
 
 
