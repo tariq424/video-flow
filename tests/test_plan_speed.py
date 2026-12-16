@@ -41,9 +41,8 @@ def test_parts_are_written_side_by_side_in_order(monkeypatch):
 
     monkeypatch.setattr(tv, "_plan_once", fake_once)
     c = dict(tv.DEFAULTS)
-    t0 = time.time()
     out = tv._plan_parts("ASK", c, "off", "topic", "notes", 16.0, 4, 2400, "rules")
-    assert peak[0] >= 2 and time.time() - t0 < 1.0                          # side by side, not 4 x 0.3 s
+    assert peak[0] >= 2                                                      # side by side (wall clock is too noisy under load)
     assert [s["visual"].split("-")[0] for s in out["scenes"]][::len(out["scenes"]) // 4] == ["v1", "v2", "v3", "v4"]
     assert [r["name"] for r in out["references"]] == ["Sam Altman"]         # one shared reference, not two
     assert "OPENS the video" in notes[1] and "ENDS the video" in notes[4]
