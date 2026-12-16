@@ -92,6 +92,56 @@ await test('run(): another app holds the lock -> busy at once; its lock is left 
   assert.equal(fs.readFileSync(lock, 'utf8'), '424242');
 });
 
+// ---- 1b. batch mode (Grok Bot's review, 2026-12-15) ----
+function mockBatch(nImages) {
+  const calls = { sent: null, polls: 0 };
+  return {
+    calls,
+    exclusive: fn => fn(),
+    sendMessage: async (text, opts) => { calls.sent = { text, opts }; return { done: true, afterIndex: 10, messages: [{ kind: 'bot', text: 'On it.' }] }; },
+    replyImages: async () => { calls.polls++; return Array.from({ length: nImages }, (_, k) => ({ row: 11 + k, k: 0, src: 'x', width: 900, height: 506 })); },
+    saveImages: async dir => {
+      fs.mkdirSync(dir, { recursive: true });
+      return Array.from({ length: nImages }, (_, k) => { const f = path.join(dir, `image-${11 + k}-1.png`); fs.writeFileSync(f, png()); return { file: f }; });
+    },
+    waitForReply: async () => ({ done: true, messages: [{ kind: 'bot', text: 'On it.' }] }),
+    fullStatus: async () => ({ working: false }),
+  };
+}
+
+await test('runBatch(): one message for 3 scenes, pictures saved in order as scene_NN', async () => {
+  const g = mockBatch(3);
+  const r = await ib.runBatch({ prompt: 'Make 3 images.\n\nScene 3: a ship\n\nScene 7: a port\n\nScene 12: a storm', scenes: [3, 7, 12],
+    grok: g, portCheck: async () => true, outDir: path.join(TMP, 'b1'), lock: path.join(TMP, 'b1.lock'), pollMs: 5 });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(Object.keys(r.scenes).map(Number).sort((a, b) => a - b), [3, 7, 12]);
+  assert.match(r.scenes[7], /scene_07\.png$/);
+  assert.ok(g.calls.sent.text.endsWith(ib.ATTACH_EVERY) && g.calls.sent.opts.bot === 'ImageBot');
+  assert.ok(!fs.existsSync(path.join(TMP, 'b1.lock')), 'lock released');
+});
+
+await test('runBatch(): fewer pictures than scenes -> the rest are missing (they climb on)', async () => {
+  const r = await ib.runBatch({ prompt: 'p', scenes: [1, 2, 3], grok: mockBatch(2), portCheck: async () => true,
+    outDir: path.join(TMP, 'b2'), lock: path.join(TMP, 'b2.lock'), wait: 20, quietMs: 30, pollMs: 5 });
+  assert.equal(r.ok, true); assert.deepEqual(r.missing, [3]); assert.match(r.reason, /2 of 3/);
+});
+
+await test('runBatch(): at most 8 scenes, wait 60 s + 45 s each; dry run touches nothing', async () => {
+  process.env.IMAGEBOT_DRY_RUN = '1';
+  try {
+    const r = await ib.runBatch({ prompt: 'p', scenes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] });
+    assert.equal(r.reason, 'dry run'); assert.equal(r.missing.length, 8); assert.equal(r.wait, 60 + 45 * 8);
+  } finally { delete process.env.IMAGEBOT_DRY_RUN; }
+});
+
+await test('runBatch(): another app holds the lock -> busy at once, every scene missing', async () => {
+  const lk = path.join(TMP, 'b4.lock'); fs.writeFileSync(lk, '999999');
+  const r = await ib.runBatch({ prompt: 'p', scenes: [5, 6], grok: mockBatch(2), portCheck: async () => true, lock: lk });
+  assert.equal(r.ok, false); assert.match(r.reason, /busy/); assert.deepEqual(r.missing, [5, 6]);
+  assert.equal(fs.readFileSync(lk, 'utf8'), '999999', 'the other app\'s lock is left alone');
+});
+
 // ---- 2. the real saveImages() against a mocked Grok Bot page ----
 const CHROME = process.env.CHROME || [
   path.join(process.env.LOCALAPPDATA || '', 'ms-playwright'),

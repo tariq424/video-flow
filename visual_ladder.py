@@ -1228,6 +1228,88 @@ def imagebot_make(scene, out_jpg, aspect="16:9"):
     return True
 
 
+IMAGEBOT_BATCH_MAX = 8   # Grok Bot's review 2026-12-15: up to 8 shots in ONE ImageBot message (the CLI's BATCH_MAX)
+
+
+def imagebot_batch_prompt(items, aspect="16:9"):
+    """items [(n, scene)] -> one message asking for one picture per scene, labelled and in order."""
+    k = len(items)
+    head = (f"Make {k} separate images with Grok Imagine - exactly one for each scene below, in this order. Aspect ratio "
+            f"{aspect} ({'landscape' if aspect == '16:9' else 'portrait'}). Photorealistic, cinematic, unless a description "
+            "says otherwise. No text, captions or watermarks in any picture.")
+    parts = [head]
+    for n, sc in items:
+        line = f"Scene {n}: {' '.join(str(sc['visual']).split())}"
+        if any(str(x).strip() for x in sc.get("people") or []):
+            line += (" (Do not show the face of any real, named person: show them from behind, in silhouette, at a"
+                     " distance, or show their hands, workplace or objects instead.)")
+        parts.append(line)
+    return "\n\n".join(parts)   # the CLI adds "Attach every image to your reply, in scene order."
+
+
+def imagebot_batch(items, wait_s=None):
+    """items [(n, scene)] (<= IMAGEBOT_BATCH_MAX) -> the CLI's JSON {ok, scenes: {"n": path}, missing, reason}; never raises."""
+    import tempfile
+    items = items[:IMAGEBOT_BATCH_MAX]
+    wait_s = wait_s or 60 + 45 * len(items)
+    fd, bf = tempfile.mkstemp(suffix=".json", prefix="imagebot_batch_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            json.dump({"prompt": imagebot_batch_prompt(items), "scenes": [n for n, _ in items]}, fh, ensure_ascii=False)
+        r = subprocess.run([NODE, str(IMAGEBOT_CLI), "--batch-file", bf, "--wait", str(wait_s)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=wait_s + 40,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        line = next((x for x in reversed(r.stdout.splitlines()) if x.strip().startswith("{")), "")
+        return json.loads(line) if line else {"ok": False, "reason": (r.stderr or "no output")[-200:]}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": f"timeout after {wait_s + 40} s"}
+    except Exception as e:
+        return {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:150]}"}
+    finally:
+        Path(bf).unlink(missing_ok=True)
+
+
+def imagebot_batch_make(items, aspect="16:9"):
+    """items [(n, scene, out_jpg)] -> {n: True/False}: up to 8 shots from ONE ImageBot message, each fitted like a single
+    picture; every picture is checked later against its OWN scene, so one landing in the wrong place is rejected.
+    A shot whose description is a placeholder is not sent. Same off-switches as imagebot_make."""
+    global IMAGEBOT_OFF
+    out = {n: False for n, _, _ in items}
+    send = []
+    for n, sc, jpg in items:
+        visual = " ".join(str(sc.get("visual") or "").split())
+        if len(visual.split()) < IMAGEBOT_MIN_WORDS:
+            log(f"    imagebot: [{n:02d}] skipped - no real visual description ({visual!r})")
+        else:
+            send.append((n, sc, jpg))
+    if IMAGEBOT_OFF or not send:
+        return out
+    res = imagebot_batch([(n, sc) for n, sc, _ in send])
+    log(f"    imagebot batch: {len(send)} shot(s) in one message -> "
+        + (f"{len(res.get('scenes') or {})} picture(s)" if res.get("ok") else str(res.get("reason") or "no picture")[:160])
+        + f" in {res.get('secs', '?')} s")
+    why = str(res.get("reason") or "")
+    if not res.get("ok"):
+        if "debug port" in why:
+            IMAGEBOT_OFF = why
+        elif "timeout" in why or "within" in why:
+            _IMAGEBOT_MISSES[0] += 1
+            if _IMAGEBOT_MISSES[0] >= 2:
+                IMAGEBOT_OFF = "two timeouts in a row (ImageBot is not answering with pictures)"
+                log(f"    imagebot: off for this run - {IMAGEBOT_OFF}")
+        return out
+    _IMAGEBOT_MISSES[0] = 0
+    got = {int(k): v for k, v in (res.get("scenes") or {}).items()}
+    for n, sc, jpg in send:
+        if n in got:
+            try:
+                _to_jpg_fit(Path(got[n]).read_bytes(), jpg)
+                out[n] = True
+            except Exception as e:
+                log(f"    imagebot: [{n:02d}] {type(e).__name__}: {str(e)[:100]}")
+    return out
+
+
 def cloud_make(scene, out_jpg, account_id):
     """No GPU: one Cloudflare FLUX still; checked later. -> True when made (errors logged by the caller)."""
     cloudflare_still(scene["visual"], out_jpg, account_id, medium=scene.get("medium", "photo"))
