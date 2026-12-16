@@ -629,6 +629,45 @@ def _ia_txt(v):
 _STOP = {"the", "a", "an", "of", "in", "on", "at", "with", "and", "for", "to", "from", "by", "into", "over"}
 
 
+# --- queries (Grok Bot's speed spec, item 7) ----------------------------------------------------------------------------
+# A search is the subject plus its main action, plus the setting when it matters ("hummingbird hovering feeder"): never
+# the full beat prompt, never style / camera words, and never a pose or mood word on its own. Koda gets the same queries.
+QUERY_MAX_WORDS = 6
+STYLE_WORDS = re.compile(
+    r"\b(photo-?realistic|realistic|cinematic|film grain|4k|8k|uhd|hd|hdr|high detail|bokeh|shallow depth of field|"
+    r"slow[- ]motion|b-?roll|stock|footage|video|clip|photo(graph)?|image|picture|shot|angle|close-?up|extreme|"
+    r"wide|medium|establishing|aerial view|lens|lighting|16:9|9:16|landscape orientation)\b", re.I)
+MOOD_POSE = {"dramatic", "moody", "emotional", "sad", "happy", "joyful", "mysterious", "serene", "peaceful", "tense",
+             "beautiful", "epic", "ominous", "atmosphere", "aesthetic", "somber", "sombre", "nostalgic", "hopeful", "lonely", "calm", "atmospheric",
+             "dark", "bright", "warm", "cold", "golden", "soft", "standing", "sitting", "posing", "pose", "looking",
+             "portrait", "silhouette", "silhouetted", "thoughtful", "pensive", "smiling", "staring", "gazing", "mood",
+             "vibe", "feeling", "concept", "abstract", "background", "scene", "view"}
+
+
+def clean_query(q):
+    """One search phrase -> subject + action (+ setting), at most QUERY_MAX_WORDS content words; '' when nothing but
+    style, pose or mood words is left (such a query is dropped)."""
+    t = STYLE_WORDS.sub(" ", str(q or ""))
+    words = [w for w in re.findall(r"[A-Za-z0-9'-]+", t) if w.lower() not in _STOP and w.strip("-'")]
+    if not [w for w in words if w.lower() not in MOOD_POSE]:
+        return ""
+    return " ".join(words[:QUERY_MAX_WORDS])
+
+
+def queries_of(scene, k=3):
+    """The shot's searches, cleaned and de-duplicated; when it has none, its subject read from the visual (never the
+    whole prompt)."""
+    out = []
+    for q in list(scene.get("queries") or []) + [scene.get("stock") or ""]:
+        c = clean_query(q)
+        if c and c.lower() not in [x.lower() for x in out]:
+            out.append(c)
+    if not out:
+        c = clean_query(re.sub(r"^\s*(a|an|the)\b", "", str(scene.get("visual") or scene.get("shot") or ""))[:120])
+        out = [c] if c else []
+    return out[:k]
+
+
 def short_q(q, k=3):
     """The first k content words of a search phrase - archive and photo libraries match EVERY word, so a 6-word stock
     phrase finds nothing there ("Israeli Supreme Court building Jerusalem exterior" -> 0, "Israeli Supreme Court" -> 11)."""
@@ -799,7 +838,7 @@ def _parallel(fn, items, workers=4, budget=120):
 
 def stock_prefetch(scene, d):
     """No GPU: search every phrasing, rank, download the top candidates' small previews + 4-frame sheets."""
-    qs = [q for q in (scene.get("queries") or [scene.get("stock") or ""]) if q]
+    qs = queries_of(scene)
     if not qs:
         return []
     pool = wide_search(qs)
@@ -1082,7 +1121,7 @@ def photo_prefetch(scene, d):
     archive phrase (a person, an event and year) AND short forms of its stock phrases - before, a shot without an archive
     phrase got no photo search at all. Openverse for the first two phrases (its anonymous daily allowance), Commons for all."""
     qs = []
-    for q in [scene.get("photo") or ""] + [short_q(x) for x in list(scene.get("queries") or [scene.get("stock") or ""])[:3]]:
+    for q in [scene.get("photo") or ""] + [short_q(x) for x in queries_of(scene)]:
         if q and q.lower() not in [x.lower() for x in qs]:
             qs.append(q)
     if not qs:
