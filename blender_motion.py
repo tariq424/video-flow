@@ -320,10 +320,10 @@ for k, sc in enumerate(cfg["scenes"], 1):
     frames_dir = os.path.join(OUT, "frames_%02d" % sc["n"])
     os.makedirs(frames_dir, exist_ok=True)
     scene.render.filepath = os.path.join(frames_dir, "frame_")
-    print("BLENDER_SCENE_START %d (%s)" % (k, shot), flush=True)
+    print("BLENDER_SCENE_START %d (%s)" % (sc["n"], shot), flush=True)   # the shot's own number (several Blenders)
     bpy.ops.render.render(animation=True)
     print("BLENDER_SCENE_DONE %d frames=%d dir=%s"
-          % (k, f1 - f0 + 1, frames_dir), flush=True)
+          % (sc["n"], f1 - f0 + 1, frames_dir), flush=True)
     # this shot's plane must not overlap (z-fight with) the next shot's
     bpy.data.objects.remove(obj, do_unlink=True)
 
@@ -626,6 +626,25 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
                         proc.kill()
                         proc.wait()
         bad = [pr.returncode for pr in procs if pr.returncode != 0]
+        if bad and len(procs) > 1:
+            # Grok Bot's review: side-by-side Blenders can run out of VRAM on heavy shots - redo only the shots whose
+            # frames are missing, in ONE Blender, before giving up
+            redo = [sc for sc in cfg_scenes if len(glob.glob(os.path.join(out_dir, "frames_%02d" % sc["n"], "frame_*.jpg")))
+                    < sc["frames"] - 1]
+            print(f"blender: {len(bad)} of {len(procs)} Blender(s) failed (exit {bad[0]}) - redrawing "
+                  f"{len(redo)} shot(s) in one Blender", flush=True)
+            bad = []
+            if redo:
+                for sc in redo:
+                    shutil.rmtree(os.path.join(out_dir, "frames_%02d" % sc["n"]), ignore_errors=True)
+                cp = os.path.join(out_dir, "blender_cfg_redo.json")
+                with open(cp, "w", encoding="utf-8") as f:
+                    json.dump({"scenes": redo, "out_dir": out_dir, "width": width, "height": height, "fps": fps}, f, indent=1)
+                with interlock.gpu("Blender redo, %d shot(s)" % len(redo), log=lambda m: print("blender: " + m, flush=True)):
+                    r = subprocess.run([blender, "-b", "--python", bpy_path, "--", cp], cwd=out_dir,
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                if r.returncode != 0:
+                    bad = [r.returncode]
         if bad:
             raise RuntimeError(f"blender exited {bad[0]} "
                                f"({done[0]}/{len(cfg_scenes)} shots rendered)")
