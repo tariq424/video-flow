@@ -1445,7 +1445,8 @@ def stage_fit(t, s, clip):
         sheet.parent.mkdir(parents=True, exist_ok=True)
         if not vl.clip_sheet(clip, vl.clip_duration(clip), sheet):
             return {"ok": False, "why": "no frames could be read"}
-        ok, why = vl.check(sheet, s["narration"], s.get("prompt", ""), clip=True, labels_ok=True)   # labels are by design
+        ok, why = vl.check(sheet, s["narration"], s.get("prompt", ""), clip=True, labels_ok=True,   # labels are by design
+                           ai_made=True)
     except Exception as e:
         ok, why = False, f"check failed ({type(e).__name__}: {str(e)[:80]})"
     vl.log(f"    stage fit: {why}")
@@ -1664,6 +1665,7 @@ def cmd_visuals(target):
     """The pictures stage, timed: job_timing's report (timing_report.md) is written when it ends, also on a crash."""
     t = Path(target)
     rec = jt.Recorder(t, _beat_now, job=jt.load(t).get("job"))
+    vl.reset_judge()   # speed spec item 3: one judgement per candidate per job
     TIMING.update(rec=rec, ladder=None)
     for name, label, hit in TIMED:
         rec.wrap(vl, name, label, hit)
@@ -1678,7 +1680,7 @@ def cmd_visuals(target):
             lad = TIMING["ladder"]
             if lad is None:
                 lad = json.loads((t / "ladder.json").read_text(encoding="utf-8")) if (t / "ladder.json").is_file() else {}
-            d = rec.save(lad)
+            d = rec.save(lad, judge=vl.judge_stats())
             rungs, _, slow = jt.summarize(d)
             log(f"timing: pictures {d['visuals_s'] / 60:.1f} min; " + ", ".join(
                 f"{k} {v['tries']}x/{v['total_s']:.0f}s" for k, v in sorted(rungs.items(), key=lambda x: -x[1]["total_s"])[:6])
