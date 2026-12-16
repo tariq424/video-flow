@@ -1210,6 +1210,19 @@ def run_flow(t, p, rows, meta):
 
 
 # ------------------------------------------------------------------ visuals: ladder first, Flow last
+def imagebot_turns(shots, cap, used):
+    """Which of these shots may ask ImageBot -> {shot: True/False}. The cap (imagebot_max) counts over the whole
+    video: ai_batch runs once for the AI rungs and again for shots Flow did not deliver, and a shot is never counted
+    twice (the caller adds 1 to `used` only for a shot it really sends)."""
+    room = max(0, int(cap) - int(used))
+    out = {}
+    for n in shots:
+        if n not in out:
+            out[n] = room > 0
+            room -= out[n]
+    return out
+
+
 def _have(meta, t, s):
     """The scene has its picture or clip for this prompt - real stock footage included (flow_generate's own check
     counts "stock" as a placeholder still; here stock footage is a real, checked clip)."""
@@ -1710,13 +1723,13 @@ def cmd_visuals(target):
         elif left:
             # ImageBot (owner 2026-12-15): Grok Bot's ImageBot through the local bridge - one at a time (one app window),
             # at most imagebot_max shots per video, each cut at ~3 min; a miss climbs on like any other rung
-            room = cap - ib_used[0]   # the cap is per VIDEO: ai_batch also runs again for shots Flow did not deliver
-            log(f"AI stills: ImageBot for {min(room, len(left))} of {len(left)} scene(s) ...")
+            turns = imagebot_turns([x[0] for x in left], cap, ib_used[0])   # the cap is per VIDEO
+            log(f"AI stills: ImageBot for {sum(turns.values())} of {len(left)} scene(s) ...")
             made = []
-            for i, (n, sc, _) in enumerate(left):
+            for n, sc, _ in left:
                 vl.TRACE = ladder[n]["tried"]
                 part = stage / f"scene_{n:02d}_imagebot.jpg"
-                if i >= room:
+                if not turns[n]:
                     vl.TRACE.append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
                     ok = False
                 elif vl.IMAGEBOT_OFF:
