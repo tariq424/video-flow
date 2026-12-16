@@ -433,28 +433,32 @@ def test_imagebot_rung_mocks_cli(tmp_path, monkeypatch):
 
 def test_imagebot_prompt_reaches_the_cli_unchanged(tmp_path, monkeypatch):
     """2026-12-15: the prompt travels in a UTF-8 file, never argv - hyphens, quotes, apostrophes, & | < > and a newline
-    reach the CLI (the real tools/imagebot_request.mjs, here running a stand-in bridge) byte for byte."""
+    reach the real tools/imagebot_request.mjs (in dry-run mode: Grok Bot is never touched) byte for byte."""
     import shutil
     import visual_ladder as vl
     node = shutil.which("node") or vl.NODE
     monkeypatch.setattr(vl, "NODE", node)
-    bridge = tmp_path / "bridge"
-    bridge.mkdir()
-    (bridge / "imagebot_request.mjs").write_text(
-        "import fs from 'node:fs';\n"
-        "export async function cli() {\n"
-        "  const pf = process.argv[process.argv.indexOf('--prompt-file') + 1];\n"
-        "  const sent = fs.readFileSync(pf, 'utf8');\n"
-        "  fs.writeSync(1, 'noise\\n' + JSON.stringify({ ok: false, reason: 'stand-in', sent }) + '\\n');\n"
-        "}\n", encoding="utf-8")
-    monkeypatch.setenv("GROK_BRIDGE_DIR", str(bridge))
+    monkeypatch.setenv("IMAGEBOT_DRY_RUN", "1")
     prompt = ("A pilot's view - \"climb\" & bank <left> | 50% throttle, it's 5 o'clock\n"
               "second line: don't stop - 'quoted' \u2014 caf\u00e9")
     res = vl.imagebot_request(prompt, wait_s=20)
-    assert res.get("sent") == prompt, res
+    assert res.get("reason") == "dry run", res
+    assert res.get("sent") == prompt + "\n\nAttach the image to your reply. Do not copy it to the PC.", res
 
     built = vl.imagebot_prompt({"visual": 'The Wright Flyer\'s wing - "warped" by hand', "people": []})
     assert 'The Wright Flyer\'s wing - "warped" by hand' in built and "F:\\ImageBot" not in built
+
+
+def test_imagebot_cli_node_tests():
+    """tests/imagebot_cli_test.mjs: run() with a mocked Grok Bot, and saveImages() on a mocked page in a headless
+    Chromium (skipped there when no Chromium is installed). Never touches the real app."""
+    import shutil
+    import subprocess as _sp
+    import visual_ladder as vl
+    node = shutil.which("node") or vl.NODE
+    test = Path(__file__).resolve().parent / "imagebot_cli_test.mjs"
+    r = _sp.run([node, str(test)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    assert r.returncode == 0 and "all passed" in r.stdout, r.stdout[-2000:] + r.stderr[-1000:]
 
 
 def test_imagebot_skips_an_empty_or_placeholder_visual(monkeypatch):
