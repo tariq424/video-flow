@@ -42,6 +42,7 @@ FACTORY = "http://127.0.0.1:42078"
 CHROME = ("show more", "copy message", "share prompt", "edit message", "chatgpt can make mistakes", "latest response",
           "add files and more", "ask chatgpt", "visualizing video frames")
 PLACEHOLDER = re.compile(r"<\s*one-line reason\s*>\.?", re.I)
+BARE = re.compile(r"\b(verdict|pass(ed)?|reject(ed)?|green)\b", re.I)
 
 
 def clean_reason(raw):
@@ -51,7 +52,21 @@ def clean_reason(raw):
     low = s.lower()
     cut = min([low.find(p) for p in CHROME if low.find(p) >= 0] or [len(s)])
     s = PLACEHOLDER.sub("", s[:cut]).strip(" .-:;,")
+    if not BARE.sub("", s).strip(" .-:;,!"):   # only "PASS" / "REJECT" (Studio's fix, Grok Bot 2026-12-16)
+        return "(no reason given)", True
     return (s, False) if len(s) >= 3 else ("(no reason given)", True)
+
+
+# Tariq's ruling 2026-12-16: licence-free real footage of a known person is GREEN. A REJECT on a real clip whose
+# reason is only that someone is recognisable / famous is overridden to PASS (Koda does this too; this is the backstop).
+RECOG = re.compile(r"recogni[sz]|known (real )?person|famous|celebrit|public figure|real person|likeness|identifiable", re.I)
+WRONG = re.compile(r"\bwrong\b|\bnot (the|a|an)\b|instead of|different (person|man|woman|subject|object)|missing|"
+                   r"none of|absent|does not show|doesn'?t show|no sign|not visible|not shown|unrelated|avoid", re.I)
+
+
+def recognisability_only(reason):
+    r = str(reason or "")
+    return bool(RECOG.search(r)) and not WRONG.search(r)
 
 
 def is_real(source):
@@ -94,7 +109,8 @@ class Inspector:
     def check(self, item):
         """-> the verdict record (also kept in self.records)."""
         rec = {"job": self.job_id, "n": item["n"], "source": item.get("source"), "flagged": item.get("flagged", False),
-               "mode": self.mode, "clip": item["clip"], "verdict": None, "reason": "", "secs": 0.0,
+               "mode": self.mode, "clip": item["clip"], "clip_kind": "real" if item.get("real") else "ai",
+               "verdict": None, "reason": "", "secs": 0.0,
                "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         if self.off:
             rec["reason"] = f"inspector off for this job: {self.off}"
@@ -104,12 +120,21 @@ class Inspector:
                 kw = {"timeout_s": self.timeout_s, "real": bool(item.get("real"))}
                 if self.stop is not None:
                     kw["stop"] = self.stop
-                v, why, secs = self.ask(rid, item["clip"], item.get("prompt", ""), item.get("narration", ""),
-                                        item.get("avoid", ""), item.get("people", ()), **kw)
+                got = self.ask(rid, item["clip"], item.get("prompt", ""), item.get("narration", ""),
+                               item.get("avoid", ""), item.get("people", ()), **kw)
+                v, why, secs = got[:3]
+                extra = got[3] if len(got) > 3 and isinstance(got[3], dict) else {}
             except Exception as e:   # the ask never raises, but a check must never stop a job
-                v, why, secs = None, f"{type(e).__name__}: {str(e)[:120]}", 0.0
+                v, why, secs, extra = None, f"{type(e).__name__}: {str(e)[:120]}", 0.0, {}
             clean, missing = clean_reason(why) if v else (str(why), False)
             rec.update(verdict=v, reason=clean[:300], secs=secs, raw=str(why)[:2000], reason_missing=missing)
+            if extra.get("notes"):   # ChatGPT's own verdict and reason (Koda's verdict is the final one)
+                rec["koda_notes"] = extra["notes"]
+            if v == "REJECT" and item.get("real") and recognisability_only(clean):
+                log_line = f"[{item['n']:02d}] video QC: REJECT flipped to PASS (real footage, recognisability only): {clean[:160]}"
+                self.log(log_line)
+                rec.update(verdict="PASS", overridden="REJECT", reason_original=clean[:300],
+                           reason=f"GREEN - a known person in licensed real footage is cleared (Tariq, 2026-12-16): {clean}"[:300])
             if v is None:
                 self.fails += 1
                 if self.fails >= FAILS_OFF:
