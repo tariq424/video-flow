@@ -1258,7 +1258,10 @@ def review_reason(rec):
         return None
     fit = rec.get("fit") if src == "stage" else None
     if fit:
-        return None if fit.get("ok") else f"a 3D scene the judge did not pass: {fit.get('why', '')}"[:220]
+        if fit.get("ok"):
+            return f"a 3D scene the judge passed weakly (names nothing of the line): {fit.get('why', '')}"[:220] \
+                if fit.get("weak") else None
+        return f"a 3D scene the judge did not pass: {fit.get('why', '')}"[:220]
     return UNCHECKED[src]
 
 
@@ -1276,7 +1279,23 @@ def stage_fit(t, s, clip):
     except Exception as e:
         ok, why = False, f"check failed ({type(e).__name__}: {str(e)[:80]})"
     vl.log(f"    stage fit: {why}")
-    return {"ok": bool(ok), "why": str(why)[:200]}
+    fit = {"ok": bool(ok), "why": str(why)[:200]}
+    if ok and not _shares_a_noun(s.get("narration", "") + " " + s.get("prompt", ""), why):
+        fit["weak"] = True   # Grok Bot's review: a pass that names nothing of the beat may be the judge being lenient
+    return fit
+
+
+_STOP = set("""about after again against also among another around because been before being between both cannot could
+during each every first from further have having here into itself just like made make many more most much must only other
+over same shot should shows since some such than that their them then there these they this those through under until very
+were what when where which while with would your scene video picture image frames frame clip""".split())
+
+
+def _shares_a_noun(beat, seen):
+    """Does the judge's description name at least one content word (5+ letters) of the beat?"""
+    words = lambda x: {w for w in re.findall(r"[a-z]{5,}", x.lower()) if w not in _STOP}
+    a, b = words(beat), words(seen)
+    return bool(a & b) or any(x[:5] == y[:5] for x in a for y in b)
 
 
 def _stage_ahead(t, p, flow_rows, meta):

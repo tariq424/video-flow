@@ -54,3 +54,15 @@ def test_a_check_that_crashes_fails_closed(monkeypatch, tmp_path):
     monkeypatch.setattr(vl, "clip_duration", lambda mp4: (_ for _ in ()).throw(OSError("no ffprobe")))
     fit = tv.stage_fit(tmp_path, {"n": 1, "narration": "n", "prompt": "p"}, tmp_path / "c.mp4")
     assert not fit["ok"] and "check failed" in fit["why"]
+
+
+def test_a_pass_that_names_nothing_of_the_beat_is_weak(monkeypatch, tmp_path):
+    _fake(monkeypatch, (True, "ok (related) - floating coloured cubes on a grey floor"))
+    fit = tv.stage_fit(tmp_path, {"n": 7, "narration": "Google filed a patent on attention", "prompt": "a patent document"},
+                       tmp_path / "c.mp4")
+    assert fit["ok"] and fit["weak"]
+    assert "passed weakly" in tv.review_reason({"source": "stage", "fit": fit})
+    _fake(monkeypatch, (True, "ok (related) - google patents attention: a patent document"))
+    fit = tv.stage_fit(tmp_path, {"n": 7, "narration": "Google filed a patent on attention", "prompt": "a patent document"},
+                       tmp_path / "c.mp4")
+    assert "weak" not in fit and tv.review_reason({"source": "stage", "fit": fit}) is None
