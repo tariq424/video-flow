@@ -920,7 +920,9 @@ def _new_project(page):
     fa.close_news(page)
     np_ = page.get_by_role("button", name=re.compile("new project", re.I)).first
     if not np_.count():
-        raise fa.Blocker("no 'New project' button on Flow's home page")
+        np_ = fa.new_project_button(page)   # 2026-12-15: Flow moved it into the Projects view
+    if np_ is None or not np_.count():
+        raise fa.Blocker("no 'New project' button on Flow's home page or its Projects view")
     np_.click()
     page.wait_for_timeout(9000)
     if "/project/" not in page.url:
@@ -1415,6 +1417,7 @@ def cmd_visuals(target):
     text, rows = _rows(t)
     meta = fg._load_meta(t)
     credits, flow_n = [], []
+    ai_climbed = set()   # shots that already went down the AI still rungs before Flow (ai_batch)
     tmp = t / "topic_tmp"
     tmp.mkdir(exist_ok=True)
     used, daily = veo_today(t)
@@ -1709,6 +1712,7 @@ def cmd_visuals(target):
             if not sty_first and _stylized(t, s, sc, real, meta):
                 continue
             log(f"[{n:02d}] no rung passed -> Flow")
+            ai_climbed.add(n)
             flow_n.append(n)
 
     # owner, 2026-12-12: Koda (the Gemini desktop agent, via the claude-exchange repo) is asked for the scenes no free
@@ -1827,6 +1831,22 @@ def cmd_visuals(target):
             shutil.copyfile(extra, t / s["asset"])
             meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "flow", "ts": now()}
             log(f"[{s['n']:02d}] uses its second Flow still in place of the clip")
+    # owner 2026-12-15 ("flow is not the only tool in our arsenal. use fallback on rungs if flow fails"): a shot that
+    # went straight to Flow (a recurring character, a Veo moment) and did not come back climbs the AI still rungs -
+    # Cloudflare, Bing, Grok, ImageBot, STAGE, stylized - like any other shot, before the last nets below
+    missed = [s for s in rows if s["n"] in flow_n and s["n"] not in ai_climbed and s["mode"] != "explainer"
+              and not _have(meta, t, s) and s["asset"].endswith(".jpg")]
+    if missed:
+        log(f"Flow fallback: {len(missed)} shot(s) Flow did not deliver -> the AI still rungs")
+        items = []
+        for s in missed:
+            ladder.setdefault(s["n"], {"tried": []})["tried"].append("flow: not delivered - AI still rungs instead")
+            sc, real = shot_of(s)
+            items.append((s["n"], sc, real))
+            ai_climbed.add(s["n"])
+        ai_batch(items)
+        fg._save_meta(t, meta)
+        text, rows = _rows(t)
     for s in rows:   # the last net: a STAGE scene for any shot still empty (people as abstract figures), then FLUX unchecked
         if not _have(meta, t, s) and s["mode"] != "explainer":
             sc = dict(p["scenes"][s["n"] - 1]) if s["n"] - 1 < len(p["scenes"]) else {}
