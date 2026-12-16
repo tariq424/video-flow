@@ -56,7 +56,7 @@ def test_report_has_rungs_beats_slow_beats_and_later_stages(tmp_path):
     rungs, beats, slow = jt.summarize(jt.load(tmp_path))
     assert rungs["stock video"] == {"tries": 2, "hits": 1, "median_s": 21.0, "total_s": 42.0}
     assert beats[2]["judge_calls"] == 1 and list(slow) == [2]
-    for want in ("| 2 | bing | 104.0 | 1 |", "beat 2: 104.0 s - bing 70.0s", "blender: 2.0 min", "qc: 0.6 min",
+    for want in ("| 2 | bing | n/a | 104.0 | 1 |", "beat 2: 104.0 s - bing 70.0s", "blender: 2.0 min", "qc: 0.6 min",
                  "| (batch) |", "candidate fetch", "wall time so far"):
         assert want in md, want
     assert (tmp_path / "timing_history" / "J1.json").is_file()
@@ -95,3 +95,22 @@ def test_blender_and_qc_add_their_time():
     assert 'add_stage(os.path.dirname(os.path.abspath(timeline_out)), "blender_s"' in Path(
         "blender_motion.py").read_text(encoding="utf-8")
     assert 'add_stage(job["t"], "qc_s"' in Path("video_qc.py").read_text(encoding="utf-8")
+
+
+def test_a_call_is_booked_to_the_beat_it_started_for_and_threads_to_prefetch(tmp_path):
+    import threading
+    cur = {"n": 4}
+
+    def slow():
+        cur["n"] = 9          # another beat's trail becomes current while this call runs
+        return True
+    mod = types.SimpleNamespace(stock=slow, pre=lambda: True)
+    rec = jt.Recorder(tmp_path, lambda: cur["n"])
+    rec.wrap(mod, "stock", "stock video")
+    rec.wrap(mod, "pre", "prefetch")
+    mod.stock()
+    th = threading.Thread(target=mod.pre)
+    th.start(), th.join()
+    assert [(c["beat"], c["rung"]) for c in rec.calls] == [(4, "stock video"), (jt.PREFETCH, "prefetch")]
+    rec.save({})
+    assert "| (prefetch) | - | n/a |" in (tmp_path / "timing_report.md").read_text(encoding="utf-8")

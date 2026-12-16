@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 SLOW_BEAT_S = 90   # the spec's per-beat budget before the slow rungs
+PREFETCH = "(prefetch)"   # calls made off the main thread: not booked to a beat
 
 
 class Recorder:
@@ -50,6 +51,9 @@ class Recorder:
 
         @functools.wraps(fn)
         def timed(*a, **k):
+            # the beat is fixed when the call STARTS (Grok Bot's review): a call from another thread (prefetch,
+            # parallel makers) cannot tell whose trail is current, so it is booked to "(prefetch)", never guessed
+            beat = rec.beat_of() if threading.current_thread() is threading.main_thread() else PREFETCH
             t0 = time.time()
             ok = False
             try:
@@ -60,7 +64,7 @@ class Recorder:
                     ok = False
                 return out
             finally:
-                rec.add(label, time.time() - t0, ok)
+                rec.add(label, time.time() - t0, ok, beat=beat)
 
         timed._timed = True
         setattr(module, name, timed)
@@ -152,7 +156,7 @@ def summarize(d):
     rungs = {k: {"tries": v["tries"], "hits": v["hits"], "median_s": _med(v["secs"]), "total_s": round(sum(v["secs"]), 1)}
              for k, v in per_rung.items()}
     beats = {k: {"secs": round(v["secs"], 1), "judge_calls": v["judge"], "rungs": v["rungs"]} for k, v in per_beat.items()}
-    slow = {k: v for k, v in beats.items() if k is not None and v["secs"] > SLOW_BEAT_S}
+    slow = {k: v for k, v in beats.items() if isinstance(k, int) and v["secs"] > SLOW_BEAT_S}
     return rungs, beats, slow
 
 
@@ -176,15 +180,17 @@ def report(d):
     L += ["", "## Per rung", "", "| rung | tries | hits | median s | total s |", "|---|---|---|---|---|"]
     L += [f"| {k} | {v['tries']} | {v['hits']} | {v['median_s']} | {v['total_s']} |"
           for k, v in sorted(rungs.items(), key=lambda x: -x[1]["total_s"])]
-    L += ["", "## Per beat", "", "| beat | fired | s | judge calls | where the time went |", "|---|---|---|---|---|"]
+    passes = d.get("passes") or {}   # the pass each beat locked in (the four-pass walk, spec item 4); n/a before it
+    L += ["", "## Per beat", "", "| beat | fired | pass | s | judge calls | where the time went |", "|---|---|---|---|---|---|"]
     keys = sorted({int(k) for k in fired if str(k).lstrip("-").isdigit()} | {k for k in beats if isinstance(k, int)})
     for n in keys:
         b = beats.get(n) or {"secs": 0, "judge_calls": 0, "rungs": {}}
         top = ", ".join(f"{r} {s}s" for r, s in sorted(b["rungs"].items(), key=lambda x: -x[1])[:4])
-        L.append(f"| {n} | {fired.get(str(n)) or '-'} | {b['secs']} | {b['judge_calls']} | {top} |")
-    if None in beats:
-        L.append(f"| (batch) | - | {beats[None]['secs']} | {beats[None]['judge_calls']} | "
-                 + ", ".join(f"{r} {s}s" for r, s in sorted(beats[None]['rungs'].items(), key=lambda x: -x[1])[:4]) + " |")
+        L.append(f"| {n} | {fired.get(str(n)) or '-'} | {passes.get(str(n), 'n/a')} | {b['secs']} | {b['judge_calls']} | {top} |")
+    for k, name in ((None, "(batch)"), (PREFETCH, PREFETCH)):
+        if k in beats:
+            L.append(f"| {name} | - | n/a | {beats[k]['secs']} | {beats[k]['judge_calls']} | "
+                     + ", ".join(f"{r} {s}s" for r, s in sorted(beats[k]['rungs'].items(), key=lambda x: -x[1])[:4]) + " |")
     L += ["", f"## Beats over {SLOW_BEAT_S} s", ""]
     L += ([f"- beat {n}: {v['secs']} s - " + ", ".join(f"{r} {s}s" for r, s in sorted(v['rungs'].items(), key=lambda x: -x[1]))
            for n, v in sorted(slow.items())] or ["- none"])
