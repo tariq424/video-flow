@@ -1289,7 +1289,7 @@ def _oembed(url):
     import urllib.request
     try:
         q = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
-        with urllib.request.urlopen(urllib.request.Request(q, headers={"User-Agent": "video-factory"}), timeout=10) as r:
+        with urllib.request.urlopen(urllib.request.Request(q, headers={"User-Agent": "video-factory"}), timeout=4) as r:
             return json.loads(r.read().decode("utf-8"))
     except Exception:
         return {}
