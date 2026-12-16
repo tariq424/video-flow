@@ -59,7 +59,7 @@ def test_never_falls_back_to_upload_add_button(monkeypatch):
 
 
 def test_flow_misses_climb_the_ai_rungs_before_last_nets():
-    src = inspect.getsource(tv.cmd_visuals)
+    src = inspect.getsource(tv._visuals)
     fb = src.index("Flow fallback:")
     assert src.find("ai_batch(items)", fb) > fb                            # the fallback really calls the rungs
     assert fb > src.index("_stage_ahead_take(t, ahead_stage, meta)")       # after Flow (and its STAGE stand-ins)

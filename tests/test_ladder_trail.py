@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import topic_video as tv  # noqa: E402
 
-SRC = inspect.getsource(tv.cmd_visuals)
+SRC = inspect.getsource(tv._visuals)
 
 
 def test_rungs_that_are_off_are_written_into_the_trail():
