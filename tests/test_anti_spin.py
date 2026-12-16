@@ -29,7 +29,7 @@ class _Resp:
         return self._j
 
 
-def test_a_search_breaker_trips_after_six_misses_in_a_row_and_a_hit_resets_it(monkeypatch):
+def test_outside_a_shot_each_search_call_counts_toward_the_breaker(monkeypatch):
     vl.reset_spin()
     calls = []
     answers = iter([[]] * 5 + [[{"x": 1}]] + [[]] * 6 + [[{"x": 2}]])
@@ -43,7 +43,7 @@ def test_a_search_breaker_trips_after_six_misses_in_a_row_and_a_hit_resets_it(mo
     assert not vl.spin_off("demo")
     for i in range(6, 12):
         search(f"q{i}")          # 6 misses in a row
-    assert "6 searches in a row" in vl.spin_off("demo")
+    assert "6 shots in a row" in vl.spin_off("demo")
     assert search("q99") == [] and len(calls) == 12   # off: not called again
     vl.reset_spin()
     assert not vl.spin_off("demo")
@@ -160,3 +160,46 @@ def test_a_person_beat_is_not_asked_when_only_made_is_left(tmp_path, monkeypatch
     b = kx.send("v", [{"n": 1, "query": "a", "shot": "a"}, {"n": 2, "query": "P", "shot": "P", "person": "Ada Lovelace"}],
                 tmp_path / "k")
     assert list(b["requests"]) == ["1"] and b["requests"]["1"]["kinds"] == ["made"]
+
+
+def test_the_search_breaker_counts_shots_not_calls_and_a_hit_resets_it():
+    """Grok Bot's #50 review: one miss per shot when every phrasing came back empty (searches run in worker threads)."""
+    vl.reset_spin()
+    calls = []
+    hits = set()
+
+    @vl._searched("demo2")
+    def search(q):
+        calls.append(q)
+        return [{"x": q}] if q in hits else []
+
+    def shot(i):
+        with vl.shot_searches():
+            vl._parallel(search, [f"s{i} a", f"s{i} b", f"s{i} c"], workers=3, budget=10)
+    for i in range(5):
+        shot(i)                 # 5 shots, 15 empty calls: not tripped (per call it would have been)
+    assert not vl.spin_off("demo2") and vl.SPIN["miss"]["demo2"] == 5
+    hits.add("s5 b")
+    shot(5)                     # one phrasing found something: the shot is a hit, the count resets
+    assert vl.SPIN["miss"]["demo2"] == 0
+    for i in range(6, 11):
+        shot(i)
+    assert not vl.spin_off("demo2")
+    shot(11)                    # the 6th empty shot in a row
+    assert "6 shots in a row" in vl.spin_off("demo2")
+    n = len(calls)
+    shot(12)
+    assert len(calls) == n      # off: no more calls
+
+
+def test_stage_asks_deepseek_again_only_once_for_an_unusable_answer(tmp_path, monkeypatch):
+    import stage_scene as ss
+    kit = tmp_path / "kit"
+    (kit / "tools").mkdir(parents=True)
+    (kit / "tools" / "render.mjs").write_text("", encoding="utf-8")
+    monkeypatch.setattr(ss, "KIT", kit)
+    monkeypatch.setattr(ss.shutil, "which", lambda name: "node")
+    asked = []
+    ok = ss.scene_clip("a lighthouse at dusk", "The light still turns.", 6, tmp_path / "o.mp4", tmp_path / "w",
+                       ask=lambda *a, **k: asked.append(1) or "not json at all")
+    assert ok is False and len(asked) == 2

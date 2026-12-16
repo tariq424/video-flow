@@ -90,7 +90,8 @@ def log(msg):
 
 # --- anti-spin (Grok Bot's speed spec, item 5) -------------------------------------------------------------------------
 # - a rung that fails the same way twice in a job is off for the rest of that job;
-# - a search rung trips a breaker after SEARCH_BREAKER misses (no result) in a row; a hit resets it;
+# - a search rung trips a breaker after SEARCH_BREAKER SHOTS in a row found nothing on it (Grok Bot's #50 review: per
+#   shot, as Video Studio counts - one miss when every phrasing for a shot came back empty); a hit resets it;
 # - no call is repeated with the same input: a search's answer is kept for the job and handed back;
 # - every trip is logged loudly. reset_spin() at the start of every job turns everything back on.
 # A refusal of one prompt (content policy) and a judge's reject are about that shot, not the rung: never counted.
@@ -141,25 +142,64 @@ def _search_result(rung, hit):
             return
         SPIN["miss"][rung] = SPIN["miss"].get(rung, 0) + 1
         if SPIN["miss"][rung] >= SEARCH_BREAKER:
-            _trip(rung, f"breaker: {SEARCH_BREAKER} searches in a row found nothing")
+            _trip(rung, f"breaker: {SEARCH_BREAKER} shots in a row found nothing")
+
+
+class _Shot:
+    def __init__(self):
+        self.hit = {}   # search rung -> did any phrasing for this shot find something
+
+
+@contextlib.contextmanager
+def shot_searches():
+    """The searches made inside are one shot's: when it ends, each search rung used counts ONE miss (nothing found for
+    any phrasing) or a hit. Nested uses join the outer shot; _parallel carries it into its worker threads."""
+    cur = getattr(_TL, "shot", None)
+    if cur is not None:
+        yield cur
+        return
+    sh = _TL.shot = _Shot()
+    try:
+        yield sh
+    finally:
+        _TL.shot = None
+        with _SPIN_LOCK:
+            done = dict(sh.hit)
+        for rung, hit in done.items():
+            _search_result(rung, hit)
+
+
+def _one_shot(fn):
+    @functools.wraps(fn)
+    def w(*a, **k):
+        with shot_searches():
+            return fn(*a, **k)
+    return w
 
 
 def _searched(rung):
-    """A search rung: off -> []; the same input again -> the answer it got before (never asked twice); an empty
-    answer counts toward the breaker, any answer resets it."""
+    """A search rung: off -> []; the same input again -> the answer it got before (never asked twice). Inside a shot
+    (shot_searches) the answers are pooled per shot for the breaker; outside one, each call counts."""
     def deco(fn):
         @functools.wraps(fn)
         def w(*a, **k):
             key = (rung, json.dumps([a, k], sort_keys=True, default=str).lower())
+            sh = getattr(_TL, "shot", None)
             with _SPIN_LOCK:
                 if rung in SPIN["off"]:
                     return []
-                if key in SPIN["seen"]:
-                    return list(SPIN["seen"][key])
-            out = fn(*a, **k) or []
-            with _SPIN_LOCK:
-                SPIN["seen"][key] = list(out)
-            _search_result(rung, bool(out))
+                cached = SPIN["seen"].get(key)
+            if cached is not None:
+                out = list(cached)
+            else:
+                out = fn(*a, **k) or []
+                with _SPIN_LOCK:
+                    SPIN["seen"][key] = list(out)
+            if sh is not None and cached is None:   # a kept answer was counted when it was asked
+                with _SPIN_LOCK:
+                    sh.hit[rung] = sh.hit.get(rung, False) or bool(out)
+            elif cached is None:
+                _search_result(rung, bool(out))
             return out
         w.spin_rung = rung
         return w
@@ -736,7 +776,15 @@ def _parallel(fn, items, workers=4, budget=120):
     A task slower than the budget keeps running in the background (Python cannot stop a thread), so fn must never
     write a file another rung may use: write to its own staging path and let the caller promote what it accepts."""
     ex = cf.ThreadPoolExecutor(workers)
-    futs = [ex.submit(fn, x) for x in items]
+    shot = getattr(_TL, "shot", None)   # a shot's searches stay that shot's in the worker threads (anti-spin breaker)
+
+    def run(x):
+        _TL.shot = shot
+        try:
+            return fn(x)
+        finally:
+            _TL.shot = None
+    futs = [ex.submit(run, x) for x in items]
     cf.wait(futs, timeout=budget)
     out = []
     for f in futs:
@@ -817,6 +865,7 @@ def hd_fetch(budget=600):
     return n
 
 
+@_one_shot
 def stock_video(scene, out_mp4, ask, tmp):
     k = _skey(scene)
     items = PRE[k].get("stock") if k in PRE and "stock" in PRE[k] else stock_prefetch(scene, Path(tmp) / "stock_live")
@@ -1004,6 +1053,7 @@ def _person_get(jobs, d=None, start=0):
     return [(n, c, g) for (n, c, _), g in zip(jobs, got) if g]
 
 
+@_one_shot
 def person_photo(scene, out_jpg):
     """owner, 2026-12-12: a line about a REAL, named person shows a real photo of THAT person when a free one exists
     (before stock footage or any AI picture). -> candidate or None"""
@@ -1061,6 +1111,7 @@ def _photo_get(cands, d, start):
     return [(c, g) for c, g in zip(cands, got) if g]
 
 
+@_one_shot
 def real_photo(scene, out_jpg, ask):
     k = _skey(scene)
     items = PRE[k].get("photo") if k in PRE and "photo" in PRE[k] else photo_prefetch(scene, Path(out_jpg).parent / "photo_live")
@@ -1083,6 +1134,7 @@ def real_photo(scene, out_jpg, ask):
 PRE_GEN = [0]   # bumped when PRE is cleared: a prefetch from an older generation finishing late is dropped
 
 
+@_one_shot
 def prefetch(scene, d, rungs=("person", "stock", "photo")):
     """Every rung's candidates for one shot, no GPU -> PRE[shot]. Safe to run for many shots at once."""
     gen = PRE_GEN[0]
