@@ -90,14 +90,14 @@ class Recorder:
         return _P()
 
     # --- report --------------------------------------------------------------------------------------------------
-    def data(self, ladder=None, extra=None):
+    def data(self, ladder=None, extra=None, judge=None):
         return {"job": self.job, "started": self.t0, "visuals_s": round(time.time() - self.t0, 1),
                 "phases": dict(self.phases), "calls": list(self.calls),
                 "fired": {str(k): (v or {}).get("fired") for k, v in (ladder or {}).items()},
-                "stages": dict(extra or {})}
+                "stages": dict(extra or {}), "judge": dict(judge or {})}
 
-    def save(self, ladder=None, extra=None):
-        d = self.data(ladder, extra)
+    def save(self, ladder=None, extra=None, judge=None):
+        d = self.data(ladder, extra, judge)
         old = load(self.t)
         if old.get("job") == self.job:   # keep stages another process added (plan time)
             d["stages"] = dict(old.get("stages") or {}, **d["stages"])
@@ -191,6 +191,15 @@ def report(d):
         if k in beats:
             L.append(f"| {name} | - | n/a | {beats[k]['secs']} | {beats[k]['judge_calls']} | "
                      + ", ".join(f"{r} {s}s" for r, s in sorted(beats[k]['rungs'].items(), key=lambda x: -x[1])[:4]) + " |")
+    j = d.get("judge") or {}
+    if j:   # speed spec item 3: where candidates are lost - subject, line or conflict - and which vetoes fire
+        L += ["", "## Judge", "",
+              f"- judged {j.get('judged', 0)} (cached {j.get('cached', 0)}): passed {j.get('pass_3', 0)} at 3/3 and "
+              f"{j.get('pass_2', 0)} at 2/3; rejected {j.get('rejected', 0)}",
+              "- missed flag on rejects: " + (", ".join(f"{k} {v}" for k, v in sorted((j.get("missed") or {}).items(),
+                                                                                    key=lambda x: -x[1])) or "none"),
+              "- vetoes: " + (", ".join(f"{k} {v}" for k, v in sorted((j.get("vetoes") or {}).items(),
+                                                                     key=lambda x: -x[1])) or "none")]
     L += ["", f"## Beats over {SLOW_BEAT_S} s", ""]
     L += ([f"- beat {n}: {v['secs']} s - " + ", ".join(f"{r} {s}s" for r, s in sorted(v['rungs'].items(), key=lambda x: -x[1]))
            for n, v in sorted(slow.items())] or ["- none"])

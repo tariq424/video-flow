@@ -25,6 +25,7 @@ Wide net, fast checks (owner, 2026-12-13: "cast a wide net, just like video stud
 """
 import base64
 import contextlib
+import hashlib
 import concurrent.futures as cf
 import io
 import json
@@ -44,7 +45,8 @@ OLLAMA = "http://127.0.0.1:11434"
 VISION_MODEL = "qwen2.5vl:7b"
 OK_LIC = {"cc0": 0, "pdm": 0, "by": 1, "by-sa": 2}
 LIC_NAME = {"cc0": "CC0", "pdm": "Public domain", "by": "CC BY", "by-sa": "CC BY-SA"}
-MIN_W = 1200
+STOCK_MIN_W = 960   # stock clips (was 1280): the build upscales to 1080p
+MIN_W = 640   # Grok Bot 2026-12-16 (speed spec item 3): quality is never a reason - small media is upscaled
 FAST_MODEL = "deepseek-chat"   # judge + ranking: a short yes/no answer needs no thinking (0.6 s vs 26 s, 2026-12-13)
 TOP = 6                        # candidates per shot that get ranked and may be looked at
 PRE_TOP = 3                    # Grok Bot's review 2026-12-15: of those, only the best 3 are downloaded up front. Job
@@ -119,29 +121,42 @@ top to bottom). Describe the CLIP, not the grid. Reply with ONLY JSON:
  "same_scene": true or false - do all 4 frames come from the same continuous scene (no hard cut to something unrelated)?,
  "garbled": true or false - glitchy, melted or deformed images, warped faces?}"""
 
+# Grok Bot's speed spec 2026-12-16, item 3 (his rulings of 18:11): three points, a pass at 2 of 3 - near enough is
+# fine, quality is never a reason - and a short list of vetoes that reject whatever the score.
 JUDGE = """A documentary video needs a picture for this shot.
 SHOT (the ideal picture): "{shot}"
 NARRATION over it: "{narration}"
 {era}A candidate picture shows: "{seen}"
-Would a viewer find it a sensible illustration of the NARRATION? It does not have to be the exact shot:
-- "yes": it shows what the shot or the narration is about;
-- "partly": a related scene of the same kind AND of the right era (the same kind of place, object, activity or people
-  of that time) or a fitting mood for the narration - e.g. an old printing press for a line about a pamphlet, a synagogue interior for a
-  line about the rabbinate, a parliament chamber for a line about a law;
-- "no": reject it when
-- it shows something clearly different, or a clearly different EVENT of the story than this narration describes (a
-  launch is not a splashdown, a view of the Moon's surface from orbit is not two spacecraft docking, a training photo is
-  not the mission). The same place or vehicle just before or after the moment is fine;
-- it shows a recognisable place, building or landmark that is not the one the narration is about;
-- its main subject is one person who would be taken to BE someone the narration names (a stranger must not stand in
-  for a real person); crowds, hands, places and objects are fine;
-- it is the wrong era: ships, aircraft, spacecraft, vehicles, equipment, clothing or technology that look newer than
-  the time of THIS narration (the years it names count, also when written in words: "nineteen oh three" is 1903) - a
-  modern polling station, office, phone or car never stands in for an old event;
-- it shows violence being done to people (a weapon aimed at or firing on people, victims falling, bodies, blood) -
-  a documentary never shows a real attack happening;
-- it has the wrong mood;{avoid}
-Reply with ONLY JSON: {{"fits": "yes", "partly" or "no", "why": "max 12 words"}}"""
+Score it on three points, 1 = yes, 0 = no. Near enough is fine - it does not have to be the exact shot, and picture
+quality (soft, small, plain) never matters:
+- "subject": it shows the main subject of the shot or narration, or the same kind of thing (the same kind of place,
+  object, activity or people);
+- "line": a viewer would find it a sensible illustration of the NARRATION (a related scene or a fitting mood counts);
+- "no_conflict": nothing in it contradicts the narration - not a clearly different event or moment of the story (a
+  launch is not a splashdown), not a recognisable place or landmark other than the one the narration is about, not the
+  wrong era (ships, aircraft, vehicles, equipment, clothing or technology newer than the time of the narration), not
+  the wrong mood.
+"veto" is one word, or "" for none. Set it ONLY when:
+- "stand_in": its main subject is one person who would be taken to BE someone the narration names (a stranger must not
+  stand in for a real person); crowds, hands, places and objects are fine;
+- "violence": it shows violence being done to people (a weapon aimed at or firing on people, victims falling, bodies,
+  blood) - a documentary never shows a real attack happening;
+{vetoes}Reply with ONLY JSON: {{"subject": 0 or 1, "line": 0 or 1, "no_conflict": 0 or 1, "veto": "", "why": "max 12 words"}}"""
+VETO_AVOID = """- "avoid": its main focus is something this shot must NOT show: {avoid};
+"""
+VETO_AI = """- "real_person": this picture is AI-made, and it shows a recognisable real, known person (a public figure's face or
+  likeness) - an AI likeness of a real person is never allowed (a described, unnamed type of person is fine);
+"""
+VETO_ERA = """- "era": the narration names its own date or period ({when}), and the picture is clearly from another era;
+"""
+# a line that names its own date or period, or a beat meant to look real / be evidence: a wrong era is a veto there
+DATED = re.compile(r"\b(1[5-9]\d\d|20\d\d)s?\b|\b(1[5-9]|20)\d0s\b|\b\d{1,2}(st|nd|rd|th) century\b|"
+                   r"\b(eighteen|nineteen|twenty)[- ](hundred|oh|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)", re.I)
+EVIDENCE = re.compile(r"\b(archival|archive footage|evidence|exhibit|actual (photo|footage)|real (photo|footage)|"
+                      r"historical photo(graph)?)\b", re.I)
+# a shot that ASKS for a document or sign keeps it (Grok Bot: an evidence beat showing a letter)
+WANTS_TEXT = re.compile(r"\b(sign|plaque|poster|document|page|map|newspaper|screenshot|diagram|chart|book|letter|"
+                        r"certificate|diploma|memo|note|headline|contract|report|form|ledger|telegram)s?\b", re.I)
 
 # owner, 2026-12-12 ("very few matching renditions"): a photo taken from a file or article NAMED after the person the line
 # is about IS that person - the vision model cannot know faces, so it is never asked who it is, only whether the picture
@@ -294,57 +309,131 @@ def clip_sheet(mp4, dur, out):
     return out.is_file()
 
 
-def check(image_path, narration, shot="", era=None, person="", avoid="", clip=False, labels_ok=False):
+JUDGE_VERSION = hashlib.sha1("|".join([DESCRIBE, DESCRIBE_CLIP, JUDGE, JUDGE_PERSON, VETO_AVOID, VETO_AI, VETO_ERA])
+                             .encode("utf-8")).hexdigest()[:12]
+JUDGE_CACHE = {}   # per job (reset_judge): nothing is judged twice
+JUDGE_LOG = []     # per job: one entry per real judgement (score, missed flags, veto) for the timing report
+
+
+def reset_judge():
+    JUDGE_CACHE.clear()
+    JUDGE_LOG.clear()
+
+
+def judge_stats():
+    """-> counts for the timing report: passes at 3/3 and 2/3, rejects by missed flag and by veto, cache hits."""
+    out = {"judged": 0, "pass_3": 0, "pass_2": 0, "rejected": 0, "missed": {}, "vetoes": {}, "cached": 0}
+    for e in JUDGE_LOG:
+        if e.get("cached"):
+            out["cached"] += 1
+            continue
+        out["judged"] += 1
+        if e.get("ok"):
+            out["pass_3" if e.get("score") == 3 else "pass_2"] += 1
+            continue
+        out["rejected"] += 1
+        if e.get("veto"):
+            out["vetoes"][e["veto"]] = out["vetoes"].get(e["veto"], 0) + 1
+        for f in e.get("missed") or []:
+            out["missed"][f] = out["missed"].get(f, 0) + 1
+    return out
+
+
+def _judge_key(image_path, *parts):
+    try:
+        h = hashlib.sha1(Path(image_path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return (h, JUDGE_VERSION) + tuple(str(x) for x in parts)
+
+
+def check(image_path, narration, shot="", era=None, person="", avoid="", clip=False, labels_ok=False, ai_made=False):
     """-> (ok, reason). Fails closed: a picture that cannot be described or judged is not used.
     clip=True: image_path is a 2x2 sheet of 4 frames from one clip (clip_sheet).
     labels_ok=True: a picture made in code (a STAGE scene) labels its objects on purpose - the text / sign / document
-    and overlay rules (meant for stock and photos) are skipped; it is judged on what it shows."""
+    and overlay rules (meant for stock and photos) are skipped; it is judged on what it shows.
+    ai_made=True: an AI picture - a recognisable real person in it is a veto (Tariq's people rule).
+    Item 3 of the speed spec: pass at 2 of 3 (subject, line, no_conflict) unless a veto; one judgement per candidate
+    per job (JUDGE_CACHE, keyed on the file's bytes, the question and the judge's version)."""
     era = ERA if era is None else era
+    key = _judge_key(image_path, narration, shot, era, person, avoid, clip, labels_ok, ai_made)
+    if key and key in JUDGE_CACHE:
+        ok, why = JUDGE_CACHE[key]
+        JUDGE_LOG.append({"cached": True})
+        return ok, why + " (cached)"
+    ok, why, entry = _judge(image_path, narration, shot, era, person, avoid, clip, labels_ok, ai_made)
+    JUDGE_LOG.append(dict(entry, ok=ok))
+    if key and not why.startswith(("check unavailable", "judge unavailable")):   # an outage is not a verdict
+        JUDGE_CACHE[key] = (ok, why)
+    return ok, why
+
+
+def _judge(image_path, narration, shot, era, person, avoid, clip, labels_ok, ai_made):
+    """-> (ok, reason, log entry)."""
     try:
         b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
         r = _look(b64, DESCRIBE_CLIP if clip else DESCRIBE, Path(image_path).name)
         txt = r.json()["message"]["content"]
         j = json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
     except Exception as e:
-        return False, f"check unavailable ({str(e)[:60]})"
+        return False, f"check unavailable ({str(e)[:60]})", {"veto": "unavailable"}
     if clip and str(j.get("same_scene", "true")).strip().lower() in ("false", "no", "0"):
-        return False, f"cuts to another scene ({str(j.get('seen', ''))[:70]})"
+        return False, f"cuts to another scene ({str(j.get('seen', ''))[:70]})", {"veto": "cuts"}
     seen = str(j.get("seen", ""))[:160]
     thing = str(j.get("thing", "")).lower()
     # 2026-11-22: a historical plaque (a green sign full of text) passed as "the Molasses Flood" because the model read
-    # its words back as the description. Text-heavy pictures and signs/documents are never scene pictures.
-    if not labels_ok and str(j.get("text_share", "")).strip().lower() == "lots" or not labels_ok and re.search(
-            r"\b(sign|plaque|poster|document|page|map|newspaper|text|screenshot|diagram|chart|book|letter)\b", thing):
-        return False, f"mostly text / a sign or document ({thing or seen[:60]})"
+    # its words back as the description. Text-heavy pictures and signs/documents are not scene pictures - unless the
+    # shot itself asks for a document or sign (Grok Bot, 2026-12-16).
+    wants_text = bool(WANTS_TEXT.search(f"{shot} {narration}"))
+    if not labels_ok and not wants_text and (str(j.get("text_share", "")).strip().lower() == "lots" or re.search(
+            r"\b(sign|plaque|poster|document|page|map|newspaper|text|screenshot|diagram|chart|book|letter)\b", thing)):
+        return False, f"mostly text / a sign or document ({thing or seen[:60]})", {"veto": "text"}
     seen = f"{thing}: {seen}" if thing else seen
     if _yes(j.get("overlay")) and not labels_ok:
-        return False, f"text/watermark over the picture (shows {seen[:80]})"
-    if _yes(j.get("garbled")):
-        return False, f"garbled (shows {seen[:80]})"
+        return False, f"text/watermark over the picture (shows {seen[:80]})", {"veto": "overlay"}
+    if _yes(j.get("garbled")):   # a content defect (melted objects, warped faces), not a quality one: a veto
+        return False, f"garbled (shows {seen[:80]})", {"veto": "garbled"}
     v, err = None, ""
-    for _ in range(2):   # DeepSeek now and then returns an empty answer: ask once more
+    for _ in range(2):   # DeepSeek now and then returns an empty answer: ask ONCE more (never a second opinion)
         try:
             if person:
                 prompt = JUDGE_PERSON.format(person=person, narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"))
             else:
-                avoid_line = (f"\n- it shows any of what this shot must NOT show: {avoid}" if avoid else "")
+                when = DATED.search(narration or "") or EVIDENCE.search(f"{shot} {narration}")
+                vetoes = ((VETO_AVOID.format(avoid=str(avoid).replace('"', "'")) if avoid else "")
+                          + (VETO_AI if ai_made else "")
+                          + (VETO_ERA.format(when=when.group(0)) if when else ""))
                 prompt = JUDGE.format(shot=re.sub(r"\(Same .*?\)|\bNot: [^.]*\.", "", shot or narration)[:900].replace('"', "'"),
-                                      avoid=avoid_line.replace('"', "'"),
                                       narration=narration[:400].replace('"', "'"), seen=seen.replace('"', "'"),
-                                      era=f"The story happens in {era}.\n" if era else "")
+                                      era=f"The story happens in {era}.\n" if era else "", vetoes=vetoes)
             reply = fast_ask(prompt)
             v = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])
             break
         except Exception as e:
             err = str(e)[:60]
     if v is None:
-        return False, f"judge unavailable ({err})"
-    fit = str(v.get("fits", "")).strip().lower()
-    if fit == "partly" and not person:   # a related scene or a fitting mood (Video Studio's "partly")
-        return True, f"ok (related) - {seen[:85]}"
-    if not _yes(fit):
-        return False, f"does not fit: {str(v.get('why', ''))[:70]} (shows {seen[:70]})"
-    return True, f"ok - {seen[:90]}"
+        return False, f"judge unavailable ({err})", {"veto": "unavailable"}
+    if person:   # a named person's own photo: yes / no, as before
+        if not _yes(str(v.get("fits", "")).strip().lower()):
+            return False, f"does not fit: {str(v.get('why', ''))[:70]} (shows {seen[:70]})", {"missed": ["person"]}
+        return True, f"ok - {seen[:90]}", {"score": 3}
+    veto = str(v.get("veto") or "").strip().lower().strip('"')
+    if veto and veto not in ("none", "no", "false", "0", "-"):
+        return False, f"veto: {veto} - {str(v.get('why', ''))[:70]} (shows {seen[:70]})", {"veto": veto}
+    flags = {f: _one(v.get(f)) for f in ("subject", "line", "no_conflict")}
+    score = sum(flags.values())
+    missed = [f for f, x in flags.items() if not x]
+    if score >= 2:
+        if score == 3:
+            return True, f"ok [3/3] - {seen[:90]}", {"score": 3}
+        return True, f"ok (related) [2/3, missed {missed[0]}] - {seen[:85]}", {"score": 2, "missed": missed}
+    return False, (f"does not fit [{score}/3, missed {', '.join(missed)}]: {str(v.get('why', ''))[:70]} "
+                   f"(shows {seen[:70]})"), {"score": score, "missed": missed}
+
+
+def _one(x):
+    """A 0/1 flag from the judge's JSON (1, "1", true, "yes")."""
+    return 1 if str(x).strip().lower() in ("1", "true", "yes", "1.0") else 0
 
 
 def _frame(mp4, at, out):
@@ -363,7 +452,7 @@ def _pexels(q, n=8):
                          params={"query": q, "orientation": "landscape", "per_page": n, "size": "medium"})
         out = []
         for v in r.json().get("videos", []):
-            files = sorted([f for f in v.get("video_files", []) if (f.get("width") or 0) >= 1280 and f.get("file_type") == "video/mp4"],
+            files = sorted([f for f in v.get("video_files", []) if (f.get("width") or 0) >= STOCK_MIN_W and f.get("file_type") == "video/mp4"],
                            key=lambda f: abs((f.get("width") or 0) - 1920))
             if files and 4 <= (v.get("duration") or 0) <= 60:
                 slug = re.sub(r"[-\d]+$", "", (v.get("url") or "").rstrip("/").split("/")[-1]).replace("-", " ")
@@ -389,7 +478,7 @@ def _pixabay(q, n=8):
         for v in r.json().get("hits", []):
             f = (v.get("videos") or {}).get("large") or (v.get("videos") or {}).get("medium") or {}
             sm = (v.get("videos") or {}).get("tiny") or (v.get("videos") or {}).get("small") or {}
-            if f.get("url") and (f.get("width") or 0) >= 1280 and 4 <= (v.get("duration") or 0) <= 60:
+            if f.get("url") and (f.get("width") or 0) >= STOCK_MIN_W and 4 <= (v.get("duration") or 0) <= 60:
                 out.append({"src": "pixabay", "url": f["url"], "preview": sm.get("url") or f["url"], "desc": v.get("tags", ""), "dur": v["duration"],
                             "credit": f"Video: {v.get('user', 'Pixabay')} on Pixabay ({v.get('pageURL')})"})
         return out
@@ -1086,7 +1175,7 @@ def _cloud_still(scene, out_jpg, account_id, tries):
         except Exception as e:
             log(f"    cloudflare: {str(e)[:100]}")
             return False
-        ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
+        ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""), ai_made=True)
         log(f"    cloudflare (try {k + 1}): {why}")
         if ok:
             return True
@@ -1323,7 +1412,7 @@ def cloud_make(scene, out_jpg, account_id):
 
 def ai_check(scene, out_jpg, label):
     """The usual check of a made AI still; a rejected file is removed."""
-    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
+    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""), ai_made=True)
     log(f"    {label}: {why}")
     if not ok:
         Path(out_jpg).unlink(missing_ok=True)
@@ -1397,7 +1486,7 @@ def bing_still(scene, out_jpg):
         log(f"    bing creator: {type(e).__name__}: {str(e)[:100]}")
         return False
     _to_jpg(data, out_jpg)
-    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
+    ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""), ai_made=True)
     log(f"    bing creator: {why}")
     if not ok:
         Path(out_jpg).unlink(missing_ok=True)

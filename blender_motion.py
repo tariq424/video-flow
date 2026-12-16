@@ -445,7 +445,7 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
         os.remove(old)
 
     # upscale pool: every unique still once
-    upscaled_map = {}
+    upscaled_map, big_ups = {}, []
     for i, s in enumerate(scenes, 1):
         # a scene's own still plus any extra stills ([VIDEO] scenes)
         for k, raw in enumerate([s["image"]] + list(s.get("extras") or [])):
@@ -460,8 +460,18 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
                  "-q:v", "2", up],
                 capture_output=True, text=True)
             upscaled_map[src] = up if (r.returncode == 0 and os.path.isfile(up)) else src
+            try:   # Grok Bot 2026-12-16: small media is used, not rejected - log every still upscaled more than 2x
+                from PIL import Image
+                with Image.open(src) as im:
+                    w0 = im.size[0]
+                if w0 and UPSCALE_WIDTH / w0 > 2:
+                    big_ups.append(f"{os.path.basename(src)} {w0}px x{UPSCALE_WIDTH / w0:.1f}")
+            except Exception:
+                pass
     print(f"blender: {len(upscaled_map)} still(s) upscaled to "
           f"{UPSCALE_WIDTH}px (sharpened)")
+    if big_ups:
+        print(f"blender: {len(big_ups)} still(s) upscaled more than 2x: " + "; ".join(big_ups))
 
     # plan: (kind, payload) per output part, in timeline order
     plan = []            # [("shots", cfg_scene), ("file", path)]
@@ -705,7 +715,7 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
         try:
             import job_timing
             job_timing.add_stage(os.path.dirname(os.path.abspath(timeline_out)), "blender_s",
-                                 __import__("time").time() - t_start, scenes=len(scenes))
+                                 __import__("time").time() - t_start, scenes=len(scenes), upscaled_over_2x=len(big_ups))
         except Exception as e:
             print(f"blender: timing not added ({type(e).__name__}: {str(e)[:80]})")
     return timeline_out

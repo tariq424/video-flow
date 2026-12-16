@@ -21,9 +21,9 @@ def test_story_era_only_for_past_stories():
 
 
 def test_judge_is_told_the_era_and_the_moment():
-    q = vl.JUDGE.format(shot="s", narration="n", seen="x", era="The story happens in 1969.\n", avoid="")
-    assert "1969" in q and "EVENT" in q and "wrong era" in q and '"partly"' in q
-    assert "happens in" not in vl.JUDGE.format(shot="s", narration="n", seen="x", era="", avoid="")
+    q = vl.JUDGE.format(shot="s", narration="n", seen="x", era="The story happens in 1969.\n", vetoes="")
+    assert "1969" in q and "different event" in q and "wrong era" in q and '"no_conflict"' in q
+    assert "happens in" not in vl.JUDGE.format(shot="s", narration="n", seen="x", era="", vetoes="")
 
 
 def test_source_key_same_for_credit_and_item():
