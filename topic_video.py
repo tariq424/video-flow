@@ -47,7 +47,7 @@ DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-fl
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
             "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
             "max_explainers": None,   # owner 2026-12-14: no cap on 3D scenes (None = every scene that fits; 0 = off)
-            "imagebot_enabled": True, "imagebot_max": 6}   # owner 2026-12-15: ImageBot rung after grok, per-video cap
+            "imagebot_enabled": True, "imagebot_max": 6, "imagebot_batch": True}   # owner 2026-12-15: ImageBot rung after grok, per-video cap
 REF_PREFIX = "REF "
 
 
@@ -1725,20 +1725,37 @@ def cmd_visuals(target):
             # at most imagebot_max shots per video, each cut at ~3 min; a miss climbs on like any other rung
             turns = imagebot_turns([x[0] for x in left], cap, ib_used[0])   # the cap is per VIDEO
             log(f"AI stills: ImageBot for {sum(turns.values())} of {len(left)} scene(s) ...")
+            asks = [(n, sc, stage / f"scene_{n:02d}_imagebot.jpg") for n, sc, _ in left if turns[n]]
+            for n, sc, _ in left:
+                if not turns[n]:
+                    ladder[n]["tried"].append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
+            got = {}
+            if c.get("imagebot_batch", True) and len(asks) > 1:
+                # Grok Bot's review 2026-12-15: up to 8 shots in ONE ImageBot message instead of one message (~70 s) each
+                for i in range(0, len(asks), vl.IMAGEBOT_BATCH_MAX):
+                    chunk = asks[i:i + vl.IMAGEBOT_BATCH_MAX]
+                    if vl.IMAGEBOT_OFF:
+                        for n, _, _ in chunk:
+                            ladder[n]["tried"].append(f"imagebot: skipped - off for this run ({str(vl.IMAGEBOT_OFF)[:100]})")
+                        continue
+                    vl.TRACE = trail = []
+                    ib_used[0] += len(chunk)
+                    got.update(vl.imagebot_batch_make(chunk))
+                    for n, _, _ in chunk:   # the batch's lines go into every shot's trail it covered
+                        ladder[n]["tried"].extend(trail)
+            else:
+                for n, sc, part in asks:
+                    vl.TRACE = ladder[n]["tried"]
+                    if vl.IMAGEBOT_OFF:
+                        vl.TRACE.append(f"imagebot: skipped - off for this run ({str(vl.IMAGEBOT_OFF)[:100]})")
+                        continue
+                    ib_used[0] += 1
+                    got[n] = vl.imagebot_make(sc, part)
             made = []
             for n, sc, _ in left:
                 vl.TRACE = ladder[n]["tried"]
                 part = stage / f"scene_{n:02d}_imagebot.jpg"
-                if not turns[n]:
-                    vl.TRACE.append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
-                    ok = False
-                elif vl.IMAGEBOT_OFF:
-                    vl.TRACE.append(f"imagebot: skipped - off for this run ({str(vl.IMAGEBOT_OFF)[:100]})")
-                    ok = False
-                else:
-                    ib_used[0] += 1
-                    ok = vl.imagebot_make(sc, part)
-                made.append(promote((n, sc, None), part if ok else None))
+                made.append(promote((n, sc, None), part if got.get(n) else None))
             left = check_all(made, "imagebot", "imagebot")
         for n, sc, real in left:
             s = srow[n]
