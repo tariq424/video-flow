@@ -42,12 +42,14 @@ import legal_mode as lm           # noqa: E402
 import own_clips as oc            # noqa: E402
 import stage_scene as stg         # noqa: E402
 import reference_looks as rl      # noqa: E402
+import video_qc as vqc            # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
             "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
             "max_explainers": None,   # owner 2026-12-14: no cap on 3D scenes (None = every scene that fits; 0 = off)
-            "imagebot_enabled": True, "imagebot_max": 6, "imagebot_batch": True}   # owner 2026-12-15: ImageBot rung after grok, per-video cap
+            "imagebot_enabled": True, "imagebot_max": None, "imagebot_batch": True,   # owner 2026-12-16: no count caps (None = no cap)
+            "video_qc_mode": "shadow", "video_qc_timeout_s": 180}   # Koda video inspector: off | shadow | enforce
 REF_PREFIX = "REF "
 
 
@@ -1276,10 +1278,63 @@ def swap_pool(t, srow, ladder, meta, left_now, pool):
     return still
 
 
+def _qc_info(shot_of, rows, n):
+    """(avoid, named people) of beat n, from the plan - for the video inspector."""
+    s = next((r for r in rows if r["n"] == n), None)
+    if not s:
+        return "", []
+    _, real = shot_of(s)
+    return real.get("avoid", ""), [x for x in (real.get("people") or []) if str(x).strip()]
+
+
+def video_qc_enforce(t, p, meta, ladder, job_id, shot_of, ai_batch, climbed, inspector=None):
+    """Enforce mode only (owner via Grok Bot, 2026-12-16): Koda checks each beat's clip, one at a time, before the
+    last nets; a REJECT drops the clip and the beat climbs the AI still rungs (it never waits or holds). No verdict
+    = the beat keeps its clip. -> the set of beats checked here (the end-of-run pass skips them)."""
+    c = cfg(t)
+    if vqc.mode_of(c) != "enforce":
+        return set()
+    text, rows = _rows(t)
+    items = vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n))
+    if not items:
+        return set()
+    insp = inspector or vqc.Inspector(job_id, "enforce", c.get("video_qc_timeout_s", 180), log=log)
+    log(f"video QC (enforce): {len(items)} clip(s), one at a time")
+    rejected = []
+    for x in items:
+        rec = insp.check(x)
+        ladder.setdefault(x["n"], {"tried": []})["tried"].append(vqc.trail_line(rec))
+        if rec["verdict"] == "REJECT":
+            rejected.append(x["n"])
+    vqc.save(t, insp.records)
+    if rejected:
+        for n in rejected:   # the clip and its last frame go; the beat is a still beat that climbs the AI rungs
+            s = next(r for r in rows if r["n"] == n)
+            meta.pop(s["asset"], None)
+            still = f"scene_{n:02d}.jpg"
+            meta.pop(still, None)
+            (Path(t) / still).unlink(missing_ok=True)
+            _set_video_tag(t, n, False)
+        fg._save_meta(t, meta)
+        text, rows = _rows(t)
+        items = []
+        for s in rows:
+            if s["n"] in rejected:
+                sc, real = shot_of(s)
+                items.append((s["n"], sc, real))
+                climbed.add(s["n"])
+        log(f"video QC (enforce): {len(rejected)} clip(s) rejected -> the AI still rungs: {rejected}")
+        ai_batch(items)
+        fg._save_meta(t, meta)
+    return {r["n"] for r in insp.records}
+
+
 def imagebot_turns(shots, cap, used):
     """Which of these shots may ask ImageBot -> {shot: True/False}. The cap (imagebot_max) counts over the whole
     video: ai_batch runs once for the AI rungs and again for shots Flow did not deliver, and a shot is never counted
     twice (the caller adds 1 to `used` only for a shot it really sends)."""
+    if cap is None:   # owner 2026-12-16: no count caps on pictures or clips (only Koda's image generation has one)
+        return {n: True for n in shots}
     room = max(0, int(cap) - int(used))
     out = {}
     for n in shots:
@@ -1839,8 +1894,8 @@ def cmd_visuals(target):
                 made.append(promote((n, sc, None), part if vl.grok_make(sc, part) else None))
             left = check_all(made, "grok", "grok")
         c = cfg(t)
-        cap = int(c.get("imagebot_max") or 0)
-        if left and (not c.get("imagebot_enabled", True) or vl.IMAGEBOT_OFF or ib_used[0] >= cap):
+        cap = None if c.get("imagebot_max") is None else int(c.get("imagebot_max"))   # None: no cap (owner 2026-12-16)
+        if left and (not c.get("imagebot_enabled", True) or vl.IMAGEBOT_OFF or (cap is not None and ib_used[0] >= cap)):
             skipped("imagebot", "turned off in the settings (imagebot_enabled)" if not c.get("imagebot_enabled", True)
                     else f"off for this run ({str(vl.IMAGEBOT_OFF)[:100]})" if vl.IMAGEBOT_OFF
                     else f"this video's cap of {cap} ImageBot picture(s) is used")
@@ -1865,6 +1920,8 @@ def cmd_visuals(target):
                     vl.TRACE = trail = []
                     ib_used[0] += len(chunk)
                     got.update(vl.imagebot_batch_make(chunk))
+                    if vl.IMAGEBOT_BUSY[0]:   # owner 2026-12-16: a busy lock (Studio has ImageBot) is not a miss and not counted
+                        ib_used[0] -= len(chunk)
                     for n, _, part in chunk:   # the batch's lines go into every shot's trail it covered
                         ladder[n]["tried"].extend(trail)
                         if got.get(n):   # a copy, in case the judge says it fits ANOTHER shot of the batch
@@ -1878,6 +1935,8 @@ def cmd_visuals(target):
                         continue
                     ib_used[0] += 1
                     got[n] = vl.imagebot_make(sc, part)
+                    if vl.IMAGEBOT_BUSY[0]:   # a busy lock is not a miss and not counted
+                        ib_used[0] -= 1
             made = []
             for n, sc, _ in left:
                 vl.TRACE = ladder[n]["tried"]
@@ -1911,7 +1970,7 @@ def cmd_visuals(target):
     if pending and not p.get("legal") and int(cfg(t).get("koda_wait_min", 8)) > 0:
         import koda_exchange as kx
         people_n = [x for x in pending if x[2].get("people")]
-        others = [x for x in pending if not x[2].get("people")][:int(cfg(t).get("koda_other_max", 2))]
+        others = [x for x in pending if not x[2].get("people")]   # owner 2026-12-16: no limit on Koda's stock asks
         asked = people_n + others
         early = ahead["koda"] or {"requests": {}, "at": time.time()}   # asked already, right after the search
         needs = [{"n": n, "query": (r.get("photo") if r.get("people") else r.get("stock")) or r.get("stock") or r["visual"][:80],
@@ -1919,7 +1978,7 @@ def cmd_visuals(target):
                  if str(n) not in early["requests"]]
         vid = time.strftime("%Y%m%d_%H%M%S")
         t_sent = time.time()
-        late = kx.send(vid, needs[:max(0, kx.MAX_PER_VIDEO - len(early["requests"]))], t / "topic_tmp" / "koda") if needs else None
+        late = kx.send(vid, needs, t / "topic_tmp" / "koda") if needs else None
         pend_n = {n for n, _, _ in pending}
         reqs = {k: v for k, v in dict(early["requests"], **((late or {}).get("requests") or {})).items() if int(k) in pend_n}
         batch = {"video": (late or early).get("video", vid), "requests": reqs} if reqs else None
@@ -2013,6 +2072,8 @@ def cmd_visuals(target):
         log("Flow: not needed for this video")
 
     koda_take()
+    qc_job = time.strftime("%Y%m%d_%H%M%S")
+    qc_done = video_qc_enforce(t, p, meta, ladder, qc_job, shot_of, ai_batch, ai_climbed)
     # anything still missing: a [VIDEO] scene without a clip becomes a still; every missing still gets Cloudflare
     text, rows = _rows(t)
     for s in rows:
@@ -2120,6 +2181,14 @@ def cmd_visuals(target):
     if p.get("legal"):
         sc = p.get("scenes") or []
         lm.report(t, p, [dict(s, shot=(sc[s["n"] - 1] if s["n"] - 1 < len(sc) else {}).get("shot")) for s in rows], meta)
+    c = cfg(t)
+    if vqc.mode_of(c) != "off":   # shadow (and enforce's late clips): checked in the background, the job goes on
+        items = [x for x in vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n), [r["scene"] for r in review])
+                 if x["n"] not in qc_done]
+        try:
+            vqc.start_shadow(t, qc_job, items, c.get("video_qc_timeout_s", 180), log=log)
+        except Exception as e:   # the inspector never stops a job
+            log(f"video QC: not started ({type(e).__name__}: {str(e)[:120]})")
     log("__VISUALS_DONE__")
 
 
