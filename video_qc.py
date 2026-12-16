@@ -238,8 +238,12 @@ def run_job(jf, ask=None, log=print, ended=job_ended_badly):
         why = ("asked to stop: " + stop.f.read_text(encoding="utf-8")[:100] if stop.is_set()
                else "past its deadline" if time.time() > job.get("deadline", float("inf"))
                else "its factory job was cancelled or failed" if ended(job.get("factory_job")) else "")
-        if why:
+        if why:   # the scenes left are recorded as not checked, so a gap in video_qc.json says why
             log(f"video QC (shadow): stopped before scene {x['n']:02d} - {why}")
+            rest = job["items"][job["items"].index(x):]
+            save(job["t"], [{"job": job["job"], "n": y["n"], "source": y.get("source"), "flagged": y.get("flagged", False),
+                             "mode": "shadow", "clip": y["clip"], "verdict": None, "reason": f"not checked - {why}",
+                             "secs": 0.0, "at": time.strftime("%Y-%m-%dT%H:%M:%S")} for y in rest])
             break
         rec = insp.check(x)
         save(job["t"], [rec], job.get("ladder_mtime"))

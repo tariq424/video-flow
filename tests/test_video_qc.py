@@ -217,6 +217,8 @@ def test_background_run_stops_when_asked_past_its_deadline_or_when_its_job_was_c
         return "PASS", "", 1
 
     assert len(vqc.run_job(_job(tmp_path), ask=ask, log=lambda m: None, ended=lambda j: False)) == 1
+    left = [r for r in json.loads((tmp_path / "video_qc.json").read_text()) if r["verdict"] is None]
+    assert [r["n"] for r in left] == [2, 3] and "a newer run started" in left[0]["reason"]
     (tmp_path / "STOP").unlink()
     assert vqc.run_job(_job(tmp_path, deadline=time.time() - 1), ask=ask, log=lambda m: None, ended=lambda j: False) == []
     assert vqc.run_job(_job(tmp_path, factory_job="F1"), ask=ask, log=lambda m: None, ended=lambda j: j == "F1") == []
