@@ -1248,6 +1248,19 @@ def run_flow(t, p, rows, meta):
 
 
 # ------------------------------------------------------------------ visuals: ladder first, Flow last
+def imagebot_turns(shots, cap, used):
+    """Which of these shots may ask ImageBot -> {shot: True/False}. The cap (imagebot_max) counts over the whole
+    video: ai_batch runs once for the AI rungs and again for shots Flow did not deliver, and a shot is never counted
+    twice (the caller adds 1 to `used` only for a shot it really sends)."""
+    room = max(0, int(cap) - int(used))
+    out = {}
+    for n in shots:
+        if n not in out:
+            out[n] = room > 0
+            room -= out[n]
+    return out
+
+
 def _have(meta, t, s):
     """The scene has its picture or clip for this prompt - real stock footage included (flow_generate's own check
     counts "stock" as a placeholder still; here stock footage is a real, checked clip)."""
@@ -1634,6 +1647,8 @@ def cmd_visuals(target):
     shutil.rmtree(tmp / "pre", ignore_errors=True)
     fg._save_meta(t, meta)
 
+    ib_used = [0]   # ImageBot pictures asked for in this video (imagebot_max)
+
     def ai_batch(items):
         """The AI rungs for several scenes: Cloudflare (two tries), Bing Image Creator, Grok, a STAGE scene, then Flow.
         Owner, 2026-12-13 ("collect all the assets which did not require GPU first"): every scene's picture is MADE
@@ -1700,12 +1715,23 @@ def cmd_visuals(target):
                 return nxt
             return list(left)
 
+        def skipped(rung, why):
+            """Grok Bot's review 2026-12-15: a rung that is off is written into each shot's trail too, so ladder.json
+            shows the whole order (a rung that runs logs its own attempt)."""
+            if why:
+                for n, _, _ in left:
+                    ladder[n]["tried"].append(f"{rung}: skipped - {why}")
+
+        if left and vl.CF_EXHAUSTED:
+            skipped("cloudflare", "today's free allowance is used up")
         for k in range(2):
             if not left or vl.CF_EXHAUSTED:
                 break
             log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
             res = vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=300)
             left = check_all([promote(it, r) for it, r in zip(left, res)], f"cloudflare (try {k + 1})", "cloudflare")
+        if left and vl.BING_OFF:
+            skipped("bing creator", f"off for this run ({str(vl.BING_OFF)[:100]})")
         if left and not vl.BING_OFF:   # Bing Image Creator (owner, 2026-12-12): one browser, one picture at a time
             log(f"AI stills: Bing Image Creator for {len(left)} scene(s) ...")
             if th and th.is_alive():
@@ -1715,6 +1741,9 @@ def cmd_visuals(target):
                 vl.TRACE = ladder[n]["tried"]
                 made.append(premade(n, "bing") or vl.bing_make(sc, t / srow[n]["asset"]))
             left = check_all(made, "bing creator", "bing")
+        if left and (not cfg(t).get("grok_on", True) or vl.GROK_OFF):
+            skipped("grok", "turned off in the settings (grok_on)" if not cfg(t).get("grok_on", True)
+                    else f"off for this run ({str(vl.GROK_OFF)[:100]})")
         if left and cfg(t).get("grok_on", True) and not vl.GROK_OFF:   # Grok (owner 2026-12-14): its own signed-in
             log(f"AI stills: Grok for {len(left)} scene(s) ...")   # profile, one picture at a time (~50 s each)
             made = []
@@ -1724,16 +1753,29 @@ def cmd_visuals(target):
                 made.append(promote((n, sc, None), part if vl.grok_make(sc, part) else None))
             left = check_all(made, "grok", "grok")
         c = cfg(t)
-        if left and c.get("imagebot_enabled", True) and not vl.IMAGEBOT_OFF and int(c.get("imagebot_max") or 0) > 0:
+        cap = int(c.get("imagebot_max") or 0)
+        if left and (not c.get("imagebot_enabled", True) or vl.IMAGEBOT_OFF or ib_used[0] >= cap):
+            skipped("imagebot", "turned off in the settings (imagebot_enabled)" if not c.get("imagebot_enabled", True)
+                    else f"off for this run ({str(vl.IMAGEBOT_OFF)[:100]})" if vl.IMAGEBOT_OFF
+                    else f"this video's cap of {cap} ImageBot picture(s) is used")
+        elif left:
             # ImageBot (owner 2026-12-15): Grok Bot's ImageBot through the local bridge - one at a time (one app window),
             # at most imagebot_max shots per video, each cut at ~3 min; a miss climbs on like any other rung
-            cap = int(c.get("imagebot_max") or 0)
-            log(f"AI stills: ImageBot for {min(cap, len(left))} of {len(left)} scene(s) ...")
+            turns = imagebot_turns([x[0] for x in left], cap, ib_used[0])   # the cap is per VIDEO
+            log(f"AI stills: ImageBot for {sum(turns.values())} of {len(left)} scene(s) ...")
             made = []
-            for i, (n, sc, _) in enumerate(left):
+            for n, sc, _ in left:
                 vl.TRACE = ladder[n]["tried"]
                 part = stage / f"scene_{n:02d}_imagebot.jpg"
-                ok = i < cap and not vl.IMAGEBOT_OFF and vl.imagebot_make(sc, part)
+                if not turns[n]:
+                    vl.TRACE.append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
+                    ok = False
+                elif vl.IMAGEBOT_OFF:
+                    vl.TRACE.append(f"imagebot: skipped - off for this run ({str(vl.IMAGEBOT_OFF)[:100]})")
+                    ok = False
+                else:
+                    ib_used[0] += 1
+                    ok = vl.imagebot_make(sc, part)
                 made.append(promote((n, sc, None), part if ok else None))
             left = check_all(made, "imagebot", "imagebot")
         for n, sc, real in left:
@@ -1837,6 +1879,7 @@ def cmd_visuals(target):
         flow_rows = [s for s in rows if s["n"] in flow_n]
         log(f"Flow: {len(flow_rows)} scene(s) of {len(rows)} ({sum(1 for s in flow_rows if s['mode'] == 'video')} Veo)")
         ahead_stage = _stage_ahead(t, p, flow_rows, meta)   # owner 2026-12-14: drawn locally WHILE Flow works
+        flow_why, sent_rows = "", list(flow_rows)
         try:
             made_video = reuse_last_project(t, p, flow_rows, meta)
             fg._save_meta(t, meta)   # keep what was taken even if the next step fails
@@ -1845,10 +1888,16 @@ def cmd_visuals(target):
                 made_video += run_flow(t, p, flow_rows, meta)
         except fa.AutomationFlagged as e:
             log("FLOW STOPPED - " + str(e))
+            flow_why = f"stopped - {str(e)[:120]}"
         except fa.Blocker as e:
             log("FLOW STOPPED - " + str(e))
+            flow_why = f"stopped - {str(e)[:120]}"
         except Exception as e:   # any other Flow failure: the local STAGE clips stand in, the run goes on
             log(f"FLOW FAILED - {type(e).__name__}: {str(e)[:160]} - local STAGE clips stand in")
+            flow_why = f"failed - {type(e).__name__}: {str(e)[:120]}"
+        for s in sent_rows:   # every shot sent to Flow says what came of it (ladder.json)
+            ladder.setdefault(s["n"], {"tried": []})["tried"].append(
+                "flow: delivered" if _have(meta, t, s) else f"flow: {flow_why}" if flow_why else "flow: not delivered")
         veo_add(t, made_video)
         fg._save_meta(t, meta)
         _stage_ahead_take(t, ahead_stage, meta)
