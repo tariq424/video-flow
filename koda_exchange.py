@@ -26,7 +26,9 @@ from pathlib import Path
 REPO = Path(r"F:\code\claude-exchange")
 BATCH = "stock-request-batch/1"
 RESULT = "stock-result/1"
-MAX_PER_VIDEO = 12   # as Video Studio: never zillions of requests
+# owner 2026-12-16: no limit on Koda's stock (or QC) asks. Her only cap is image GENERATION, 12 per job - the factory
+# does not ask her for generated images.
+KODA_IMAGE_GEN_MAX = 12
 BATCH_SIZE = 6
 LICENCE = ("any licence that allows commercial use: free stock licence, public domain, CC0 or CC BY (credit given); "
            "report its exact name and version (e.g. 'CC BY-SA 4.0') - a clip whose licence does not allow changes is shown unchanged")
@@ -53,7 +55,7 @@ def _tidy(t):
 
 def send(video_id, needs, target_dir):
     """needs: [{n, query, shot, person}] -> the batch record {video, requests: {n: entry}} (saved by the caller), or None.
-    At most MAX_PER_VIDEO requests, named people first, one search term asked once. Never raises."""
+    Named people first, one search term asked once; no count cap (owner 2026-12-16). Never raises."""
     try:
         if not available() or not needs:
             return None
@@ -64,7 +66,7 @@ def send(video_id, needs, target_dir):
                 continue
             seen.add(k)
             (people if x.get("person") else rest).append(x)
-        asked = (people + rest)[:MAX_PER_VIDEO]
+        asked = people + rest
         target_dir = Path(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         entries = {}
@@ -197,3 +199,83 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
         else:
             time.sleep(min(every, left))
     return got
+
+
+# --- video inspector (owner via Grok Bot, 2026-12-16: "Koda checks clips with ChatGPT") --------------------------------
+# One clip per request, kind "video_qc". Koda opens the clip on this PC, asks ChatGPT (her own session - the factory
+# never calls ChatGPT or the OpenAI API) and writes stock-result/1 with status "delivered" and verdict PASS or REJECT
+# plus a reason. The request carries the beat's prompt and the clip's path only: nothing personal (public repo).
+QC_KIND = "video_qc"
+VERDICT = re.compile(r"\b(PASS|REJECT)\b")
+
+
+def qc_request(rid, clip, prompt, narration="", avoid="", people=()):
+    """The request entry for one clip (no I/O)."""
+    who = ", ".join(str(x) for x in people if str(x).strip())
+    ask = ("VIDEO CHECK. Open the clip at clip_path, show it to ChatGPT with the beat prompt below, and ask it to judge "
+           "the clip against the prompt. Answer PASS or REJECT with a one-line reason. REJECT when: (1) the prompt's "
+           "main subject is not visible; (2) anything on the avoid list is visible; (3) the clip contradicts the prompt; "
+           "(4) a real, known person is recognisably shown" + (f" other than {who} (named in the beat)" if who else "")
+           + ". A clip that is related but not exact is a PASS. Write the stock-result/1 JSON with status 'delivered', "
+           "'verdict': 'PASS' or 'REJECT', and 'reason'. Do not edit, move or delete the clip.")
+    return {"request_id": rid, "kind": QC_KIND, "ask": ask, "clip_path": str(clip),
+            "prompt": " ".join(str(prompt or "").split())[:900], "narration": " ".join(str(narration or "").split())[:600],
+            "avoid": " ".join(str(avoid or "").split())[:300], "people_named": who[:200],
+            "deliver": "the stock-result/1 JSON only (verdict + reason)", "target_path": str(clip)}
+
+
+def qc_verdict(res):
+    """A stock-result/1 dict -> ("PASS" | "REJECT" | None, reason)."""
+    if not isinstance(res, dict) or res.get("schema") != RESULT:
+        return None, "not a stock-result/1 file"
+    if res.get("status") not in ("delivered", "done", "ok"):
+        return None, f"{res.get('status')}: {str(res.get('notes') or res.get('error') or '')[:160]}"
+    v = str(res.get("verdict") or "").strip().upper()
+    if v not in ("PASS", "REJECT"):
+        m = VERDICT.search(str(res.get("notes") or "").upper())
+        v = m.group(1) if m else ""
+    why = str(res.get("reason") or res.get("notes") or "")[:300]
+    return (v or None), (why if v else f"no verdict in the answer ({why[:120]})")
+
+
+def qc_ask(rid, clip, prompt, narration="", avoid="", people=(), timeout_s=180, every=15, stop=None):
+    """Ask Koda to check ONE clip and wait for her verdict -> (verdict | None, reason, secs). None = no verdict
+    (not sent, timeout, error); the caller keeps the clip. Never raises."""
+    t0 = time.time()
+    try:
+        if not available():
+            return None, "the claude-exchange repo is not on this PC", 0.0
+        _git("pull", "--rebase", "--autostash")
+        out = REPO / "stock_requests" / f"{rid}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"schema": BATCH, "batch_id": rid, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "job_id": rid.rsplit("_s", 1)[0],
+                                   "requests": [qc_request(rid, clip, prompt, narration, avoid, people)]}, indent=1),
+                       encoding="utf-8")
+        _git("add", f"stock_requests/{out.name}")
+        _git("commit", "-m", f"video check {rid}")
+        p = _git("push")
+        if p.returncode != 0:
+            _git("pull", "--rebase", "--autostash")
+            p = _git("push")
+        if p.returncode != 0:
+            return None, f"push failed ({(p.stderr or '')[:100]})", round(time.time() - t0, 1)
+        rf = REPO / "stock_results" / f"{rid}.json"
+        while time.time() - t0 < timeout_s:
+            if stop is not None and stop.is_set():
+                return None, "stopped", round(time.time() - t0, 1)
+            time.sleep(min(every, max(1, timeout_s - (time.time() - t0))))
+            try:
+                _git("pull", "--rebase", "--autostash", timeout=60)
+            except Exception:
+                pass
+            if rf.is_file():
+                try:
+                    res = json.loads(rf.read_text(encoding="utf-8"))
+                except ValueError:
+                    continue   # half-written: the next pull has it whole
+                v, why = qc_verdict(res)
+                return v, why, round(time.time() - t0, 1)
+        return None, f"timeout after {timeout_s} s", round(time.time() - t0, 1)
+    except Exception as e:
+        return None, f"{type(e).__name__}: {str(e)[:120]}", round(time.time() - t0, 1)

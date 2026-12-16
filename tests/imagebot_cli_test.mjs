@@ -85,11 +85,20 @@ await test('run(): closed debug port -> ok:false at once, never restarts Grok Bo
 });
 
 await test('run(): another app holds the lock -> busy at once; its lock is left alone', async () => {
-  const lock = path.join(TMP, 'l4.lock'); fs.writeFileSync(lock, '424242');
+  const live = String(process.ppid);   // a holder that is running (its PID is alive)
+  const lock = path.join(TMP, 'l4.lock'); fs.writeFileSync(lock, live);
   const t = Date.now();
   const r = await ib.run({ prompt: 'x', grok: mockGrok(), portCheck: async () => true, lock });
   assert.equal(r.ok, false); assert.match(r.reason, /busy/); assert.ok(Date.now() - t < 4000);
-  assert.equal(fs.readFileSync(lock, 'utf8'), '424242');
+  assert.equal(fs.readFileSync(lock, 'utf8'), live);
+});
+
+await test('run(): a lock left by a killed holder (dead PID) is taken at once, not read as busy', async () => {
+  const dead = await new Promise(res => { const c = spawn(process.execPath, ['-e', '0']); c.on('exit', () => res(c.pid)); });
+  const lock = path.join(TMP, 'l5.lock'); fs.writeFileSync(lock, String(dead));
+  const r = await ib.run({ prompt: 'x', grok: mockGrok(), portCheck: async () => true, lock, outDir: path.join(TMP, 'o5'), quietMs: 10, pollMs: 10 });
+  assert.doesNotMatch(String(r.reason || ''), /busy/);
+  assert.ok(!fs.existsSync(lock) || fs.readFileSync(lock, 'utf8') !== String(dead), 'the dead holder\'s lock is gone');
 });
 
 // ---- 1b. batch mode (Grok Bot's review, 2026-12-15) ----
@@ -136,10 +145,10 @@ await test('runBatch(): at most 8 scenes, wait 60 s + 45 s each; dry run touches
 });
 
 await test('runBatch(): another app holds the lock -> busy at once, every scene missing', async () => {
-  const lk = path.join(TMP, 'b4.lock'); fs.writeFileSync(lk, '999999');
+  const lk = path.join(TMP, 'b4.lock'); fs.writeFileSync(lk, String(process.ppid));
   const r = await ib.runBatch({ prompt: 'p', scenes: [5, 6], grok: mockBatch(2), portCheck: async () => true, lock: lk });
   assert.equal(r.ok, false); assert.match(r.reason, /busy/); assert.deepEqual(r.missing, [5, 6]);
-  assert.equal(fs.readFileSync(lk, 'utf8'), '999999', 'the other app\'s lock is left alone');
+  assert.equal(fs.readFileSync(lk, 'utf8'), String(process.ppid), 'the other app\'s lock is left alone');
 });
 
 // ---- 2. the real saveImages() against a mocked Grok Bot page ----

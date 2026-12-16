@@ -1,0 +1,178 @@
+"""The Koda video inspector, no count caps, and a busy ImageBot lock that is not a miss (2026-12-16).
+Koda, git and ImageBot are all mocked: nothing is sent anywhere."""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import koda_exchange as kx  # noqa: E402
+import topic_video as tv    # noqa: E402
+import video_qc as vqc      # noqa: E402
+import visual_ladder as vl  # noqa: E402
+
+
+# ---- Koda's answer -------------------------------------------------------------------------------------------------
+def test_verdict_from_field_notes_or_none():
+    ok = {"schema": kx.RESULT, "status": "delivered"}
+    assert kx.qc_verdict(dict(ok, verdict="reject", reason="a phone is visible")) == ("REJECT", "a phone is visible")
+    assert kx.qc_verdict(dict(ok, notes="PASS - the chat app is on screen"))[0] == "PASS"
+    assert kx.qc_verdict(dict(ok, notes="looked at it"))[0] is None                  # no verdict word -> no verdict
+    assert kx.qc_verdict({"schema": kx.RESULT, "status": "error", "notes": "ChatGPT down"})[0] is None
+    assert kx.qc_verdict({"status": "delivered", "verdict": "PASS"})[0] is None      # not a stock-result/1
+
+
+def test_request_has_the_checks_and_nothing_personal():
+    e = kx.qc_request("qc_1_s14", r"F:\x\scene_14.mp4", "a man at a desk, 16:9", "He typed.", "phones", ["Sam Altman"])
+    assert e["kind"] == "video_qc" and e["clip_path"].endswith("scene_14.mp4") and e["avoid"] == "phones"
+    for word in ("main subject", "avoid list", "contradicts", "real, known person", "Sam Altman", "PASS", "REJECT"):
+        assert word in e["ask"]
+    assert "@" not in json.dumps(e)
+
+
+def test_ask_waits_for_the_result_file(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(kx, "REPO", tmp_path)
+    pushes = []
+
+    def git(*a, **k):
+        pushes.append(a[0])
+        if a[0] == "pull" and pushes.count("pull") == 2:   # Koda's answer arrives with the 2nd pull
+            (tmp_path / "stock_results").mkdir(exist_ok=True)
+            (tmp_path / "stock_results" / "qc_j_s03.json").write_text(json.dumps(
+                {"schema": kx.RESULT, "status": "delivered", "verdict": "REJECT", "reason": "terminal, not a chat app"}))
+        return type("R", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(kx, "_git", git)
+    v, why, secs = kx.qc_ask("qc_j_s03", "F:/c.mp4", "a chat app", timeout_s=5, every=0.01)
+    assert (v, why) == ("REJECT", "terminal, not a chat app")
+    req = json.loads((tmp_path / "stock_requests" / "qc_j_s03.json").read_text())
+    assert req["requests"][0]["kind"] == "video_qc" and "push" in pushes
+
+
+def test_ask_timeout_is_no_verdict(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(kx, "REPO", tmp_path)
+    monkeypatch.setattr(kx, "_git", lambda *a, **k: type("R", (), {"returncode": 0, "stderr": ""})())
+    v, why, _ = kx.qc_ask("qc_j_s04", "F:/c.mp4", "x", timeout_s=0.05, every=0.01)
+    assert v is None and "timeout" in why
+
+
+# ---- the inspector -------------------------------------------------------------------------------------------------
+def test_three_no_verdicts_in_a_row_turn_it_off_and_a_verdict_resets_the_count():
+    answers = iter([(None, "timeout", 180), ("PASS", "ok", 20), (None, "t", 1), (None, "t", 1), (None, "t", 1),
+                    ("PASS", "never asked", 1)])
+    asked = []
+
+    def ask(rid, *a, **k):
+        asked.append(rid)
+        return next(answers)
+
+    insp = vqc.Inspector("J", "shadow", ask=ask, log=lambda m: None)
+    recs = [insp.check({"n": n, "clip": f"c{n}.mp4"}) for n in range(1, 7)]
+    assert [r["verdict"] for r in recs] == [None, "PASS", None, None, None, None]
+    assert insp.off and len(asked) == 5 and "off for this job" in recs[5]["reason"]
+    assert asked[0] == "qc_J_s01"
+
+
+def test_targets_are_final_clips_flagged_first(tmp_path):
+    for a in ("scene_01.mp4", "scene_03.mp4"):
+        (tmp_path / a).write_bytes(b"x")
+    rows = [{"n": 1, "asset": "scene_01.mp4", "prompt": "p1", "narration": "n1"},
+            {"n": 2, "asset": "scene_02.jpg", "prompt": "p2", "narration": "n2"},      # a still: local check only
+            {"n": 3, "asset": "scene_03.mp4", "prompt": "p3", "narration": "n3"},
+            {"n": 4, "asset": "scene_04.mp4", "prompt": "p4", "narration": "n4"}]      # no file
+    meta = {"scene_03.mp4": {"source": "stage"}}
+    out = vqc.targets(rows, meta, tmp_path, lambda n: ("phones", ["A"]), flagged=[3])
+    assert [x["n"] for x in out] == [3, 1] and out[0]["source"] == "stage" and out[0]["avoid"] == "phones"
+
+
+def test_save_logs_and_adds_to_the_trail_only_while_ladder_is_this_runs(tmp_path):
+    lf = tmp_path / "ladder.json"
+    lf.write_text(json.dumps({"3": {"tried": ["stock: no fit"]}}))
+    rec = {"job": "J", "n": 3, "mode": "shadow", "verdict": "REJECT", "reason": "no breach display", "secs": 30}
+    vqc.save(tmp_path, [rec], lf.stat().st_mtime)
+    assert json.loads(lf.read_text())["3"]["tried"][-1].startswith("video qc (shadow): REJECT - no breach display")
+    assert json.loads((tmp_path / "video_qc_log.jsonl").read_text().splitlines()[0])["n"] == 3
+    before = lf.read_text()
+    vqc.save(tmp_path, [dict(rec, n=4)], ladder_mtime=1.0)   # ladder.json is a later job's now: left alone
+    assert lf.read_text() == before
+    assert [r["n"] for r in json.loads((tmp_path / "video_qc.json").read_text())] == [3, 4]
+
+
+def test_shadow_job_changes_nothing_but_the_logs(tmp_path):
+    clip = tmp_path / "scene_05.mp4"
+    clip.write_bytes(b"clip")
+    jf = tmp_path / "job.json"
+    jf.write_text(json.dumps({"t": str(tmp_path), "job": "J", "timeout_s": 5, "ladder_mtime": None,
+                              "items": [{"n": 5, "clip": str(clip), "prompt": "p"}]}))
+    recs = vqc.run_job(jf, ask=lambda *a, **k: ("REJECT", "a phone", 3), log=lambda m: None)
+    assert recs[0]["verdict"] == "REJECT" and clip.read_bytes() == b"clip"
+
+
+def test_enforce_reject_drops_the_clip_and_climbs(tmp_path, monkeypatch):
+    rows = [{"n": 1, "asset": "scene_01.mp4", "prompt": "a chat app", "narration": "x"},
+            {"n": 2, "asset": "scene_02.mp4", "prompt": "a court", "narration": "y"}]
+    for a in ("scene_01.mp4", "scene_02.mp4", "scene_01.jpg"):
+        (tmp_path / a).write_bytes(b"x")
+    meta = {"scene_01.mp4": {"source": "stock"}, "scene_01.jpg": {"source": "video-frame"}, "scene_02.mp4": {"source": "koda"}}
+    tags, climbed, sent = [], set(), []
+    monkeypatch.setattr(tv, "cfg", lambda t: {"video_qc_mode": "enforce", "video_qc_timeout_s": 5})
+    monkeypatch.setattr(tv, "_rows", lambda t: ("", [dict(r, asset=r["asset"].replace(".mp4", ".jpg")) if r["n"] in tags
+                                                     else r for r in rows]))
+    monkeypatch.setattr(tv, "_set_video_tag", lambda t, n, on: tags.append(n))
+    monkeypatch.setattr(tv.fg, "_save_meta", lambda t, m: None)
+    monkeypatch.setattr(tv, "log", lambda m: None)
+    insp = vqc.Inspector("J", "enforce", ask=lambda rid, *a, **k: ("REJECT", "terminal", 9) if rid.endswith("01")
+                         else (None, "timeout", 180), log=lambda m: None)
+    ladder = {}
+    done = tv.video_qc_enforce(tmp_path, {}, meta, ladder, "J", lambda s: ({}, {}), sent.extend, climbed, inspector=insp)
+    assert done == {1, 2} and tags == [1] and climbed == {1} and [x[0] for x in sent] == [1]
+    assert "scene_01.mp4" not in meta and "scene_01.jpg" not in meta and not (tmp_path / "scene_01.jpg").exists()
+    assert "scene_02.mp4" in meta                                  # no verdict: the beat keeps its clip
+    assert ladder[1]["tried"][-1].endswith("-> next rung") and "no verdict" in ladder[2]["tried"][-1]
+
+
+def test_shadow_and_off_do_nothing_in_the_enforce_pass(monkeypatch):
+    for m in ("shadow", "off", "bogus"):
+        monkeypatch.setattr(tv, "cfg", lambda t, m=m: {"video_qc_mode": m})
+        assert tv.video_qc_enforce("t", {}, {}, {}, "J", None, None, set()) == set()
+
+
+def test_settings_default_to_shadow_and_no_imagebot_cap():
+    assert tv.DEFAULTS["video_qc_mode"] == "shadow" and tv.DEFAULTS["video_qc_timeout_s"] == 180
+    assert tv.DEFAULTS["imagebot_max"] is None
+
+
+# ---- no count caps -------------------------------------------------------------------------------------------------
+def test_imagebot_no_cap_means_every_shot():
+    assert tv.imagebot_turns([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], None, 99) == {n: True for n in range(1, 11)}
+    assert tv.imagebot_turns([1, 2, 3], 2, 1) == {1: True, 2: False, 3: False}   # a number still works if set
+
+
+def test_koda_stock_asks_have_no_cap(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(kx, "REPO", tmp_path)
+    monkeypatch.setattr(kx, "_git", lambda *a, **k: type("R", (), {"returncode": 0, "stderr": ""})())
+    needs = [{"n": n, "query": f"thing {n}", "shot": "s", "person": ""} for n in range(1, 21)]
+    b = kx.send("V", needs, tmp_path / "out")
+    assert len(b["requests"]) == 20 and not hasattr(kx, "MAX_PER_VIDEO")
+    src = Path(tv.__file__).read_text(encoding="utf-8")
+    assert "koda_other_max" not in src and "MAX_PER_VIDEO" not in src
+
+
+# ---- a busy ImageBot lock is not a miss ----------------------------------------------------------------------------
+def test_busy_lock_is_not_a_miss(tmp_path, monkeypatch):
+    monkeypatch.setattr(vl, "IMAGEBOT_OFF", None)
+    vl._IMAGEBOT_MISSES[0] = 1
+    monkeypatch.setattr(vl, "imagebot_batch", lambda items, wait_s=None: {"ok": False, "scenes": {},
+                                                                          "reason": "busy: another ImageBot request is running"})
+    sc = {"visual": "a long enough description of a shot"}
+    out = vl.imagebot_batch_make([(1, sc, tmp_path / "a.jpg"), (2, sc, tmp_path / "b.jpg")])
+    assert out == {1: False, 2: False} and vl.IMAGEBOT_BUSY[0] and vl._IMAGEBOT_MISSES[0] == 1 and not vl.IMAGEBOT_OFF
+    monkeypatch.setattr(vl, "imagebot_request", lambda prompt, wait_s=None: {"ok": False, "reason": "busy: x"})
+    assert vl.imagebot_make(sc, tmp_path / "c.jpg") is False and vl.IMAGEBOT_BUSY[0] and vl._IMAGEBOT_MISSES[0] == 1
+    src = Path(tv.__file__).read_text(encoding="utf-8")
+    assert src.count("if vl.IMAGEBOT_BUSY[0]") == 2   # both ImageBot paths give the count back

@@ -50,6 +50,14 @@ export function runId(now = new Date()) {
     `${z(now.getSeconds())}_${process.pid}`;
 }
 
+// A lock whose holder was killed (a timed-out call is killed by its caller, so its finally never runs) is stale at once,
+// not after 10 min: otherwise every later try would read "busy". Only a PID we can see is not running counts as gone.
+function holderGone(lock) {
+  const pid = Number(fs.readFileSync(lock, 'utf8').trim());
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+}
+
 async function takeLock(lock, deadline) {
   for (;;) {
     try {
@@ -57,7 +65,7 @@ async function takeLock(lock, deadline) {
       const fd = fs.openSync(lock, 'wx'); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
       return true;
     } catch {
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) { fs.rmSync(lock, { force: true }); continue; } } catch {}
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS || holderGone(lock)) { fs.rmSync(lock, { force: true }); continue; } } catch {}
       if (Date.now() >= deadline) return false;
       await sleep(500);
     }

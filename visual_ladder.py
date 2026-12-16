@@ -1157,6 +1157,7 @@ IMAGEBOT_CLI = Path(__file__).resolve().parent / "tools" / "imagebot_request.mjs
 IMAGEBOT_WAIT_S = 170   # the CLI's own wait; the whole call is cut at about 180 s plus start-up
 IMAGEBOT_OFF = None     # why ImageBot is off for this run
 _IMAGEBOT_MISSES = [0]
+IMAGEBOT_BUSY = [False]   # the last ImageBot call found the shared lock taken (Studio's turn): not a miss, not counted
 IMAGEBOT_MIN_WORDS = 4  # a description shorter than this is a placeholder ("a beat"), not something to draw
 
 
@@ -1195,6 +1196,7 @@ def imagebot_make(scene, out_jpg, aspect="16:9"):
     """No GPU: one ImageBot picture, fitted like the grok rung's (cropped near 16:9, otherwise whole over a blurred
     fill - never stretched); it is checked later with the others. -> True when a picture was made."""
     global IMAGEBOT_OFF
+    IMAGEBOT_BUSY[0] = False
     if IMAGEBOT_OFF:
         return False
     visual = " ".join(str(scene.get("visual") or "").split())
@@ -1204,6 +1206,7 @@ def imagebot_make(scene, out_jpg, aspect="16:9"):
     prompt = imagebot_prompt(scene, aspect)
     log("    imagebot: prompt " + json.dumps(prompt, ensure_ascii=False))
     res = imagebot_request(prompt)
+    IMAGEBOT_BUSY[0] = str(res.get("reason") or "").startswith("busy")
     if res.get("sent") and res["sent"] != prompt:
         log("    imagebot: sent " + json.dumps(res["sent"], ensure_ascii=False))
     if not res.get("ok"):
@@ -1282,9 +1285,11 @@ def imagebot_batch_make(items, aspect="16:9"):
             log(f"    imagebot: [{n:02d}] skipped - no real visual description ({visual!r})")
         else:
             send.append((n, sc, jpg))
+    IMAGEBOT_BUSY[0] = False
     if IMAGEBOT_OFF or not send:
         return out
     res = imagebot_batch([(n, sc) for n, sc, _ in send])
+    IMAGEBOT_BUSY[0] = str(res.get("reason") or "").startswith("busy")
     log(f"    imagebot batch: {len(send)} shot(s) in one message -> "
         + (f"{len(res.get('scenes') or {})} picture(s)" if res.get("ok") else str(res.get("reason") or "no picture")[:160])
         + f" in {res.get('secs', '?')} s")
