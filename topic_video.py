@@ -145,7 +145,7 @@ footage, a real photo, or an AI image. Plan ONE video and answer with ONE JSON o
  "references": [ {"name": "Short Name", "kind": "character|place|object",
                   "sheet": "a precise visual description used to draw ONE reference image of it"} ],
  "scenes": [ {"visual": "ONE shot, described for an image model", "narration": "the voice-over for this shot",
-              "refs": ["Short Name"], "stock": "3-6 word stock-footage search", "photo": "real-photo search or empty",
+              "refs": ["Short Name"], "stock": "2-6 word stock search: subject + action (+ setting)", "photo": "real-photo search or empty",
               "people": ["Full Name"], "motion": 0, "explainer": ""} ]
 }
 
@@ -571,8 +571,13 @@ For EACH shot, in the same order:
   building's exterior, the empty street), a memorial with candles or flowers, or a sober archive mood instead; the
   narration carries the facts. The searches follow the same rule.
 - "queries": three free stock footage searches, most specific first, then two broader phrasings or synonyms that still
-  show the same thing (a stock library matches words): ["concert pianist grand piano stage spotlight", "pianist playing
-  piano concert hall", "classical piano performance"]; 3-8 words each; things, places, actions - never a person's name.
+  show the same thing (a stock library matches words). Each is the SUBJECT plus its main ACTION, plus the SETTING when
+  it matters: ["pianist playing grand piano stage", "pianist playing piano concert hall", "classical piano concert"],
+  ["hummingbird hovering feeder", "hummingbird drinking flower", "hummingbird flying"]; 2-6 words each; never a style,
+  camera or mood word (cinematic, close-up, dramatic), never a pose or mood on its own, never a person's name. The
+  subject is the LINE'S MAIN SUBJECT, named first - never an example or contrast the line uses ("darts in brief bursts
+  like a kestrel" -> hummingbird, not kestrel; "unlike bees", "as big as a dime" are never the subject). The same holds
+  for the "visual": it shows the main subject, never the thing it is compared with.
 - "avoid": what a search or a picture maker could wrongly show for this shot, a few words ("modern cars, smartphones,
   a cartoon"), or "".
 - "photo": a real person's full name, or an event and year, to find an archive photo; "" if none.
@@ -615,8 +620,9 @@ def _chunks(narration, lo, hi):
 
 
 def _clean_queries(v, fallback=""):
-    qs = [" ".join(str(x).split())[:80] for x in (v if isinstance(v, list) else [v]) if str(x or "").strip()][:3]
-    return qs or ([fallback] if fallback else [])
+    """speed spec item 7: subject + action (+ setting); style / camera words out, mood-or-pose-only queries dropped."""
+    qs = vl.queries_of({"queries": v if isinstance(v, list) else [v]})
+    return qs or vl.queries_of({"stock": fallback})
 
 
 SPLIT_WORKERS = 8
@@ -1584,7 +1590,7 @@ def _ahead(t, p, empty, used, daily, acct, busy):
     people = [x for x in empty if x[2].get("people") and not (x[1].get("mode") == "video" and used < daily)]
     if koda_on and people:
         import koda_exchange as kx
-        needs = [{"n": n, "query": real.get("photo") or real.get("stock") or real["visual"][:80],
+        needs = [{"n": n, "query": real.get("photo") or (vl.queries_of(real) or [""])[0],
                   "shot": real.get("visual", ""), "person": real["people"][0]} for n, _, real in people]
         b = kx.send(time.strftime("%Y%m%d_%H%M%S"), needs, t / "topic_tmp" / "koda")
         if b:
@@ -2067,7 +2073,7 @@ def _visuals(target):
         others = [x for x in pending if not x[2].get("people")]   # owner 2026-12-16: no limit on Koda's stock asks
         asked = people_n + others
         early = ahead["koda"] or {"requests": {}, "at": time.time()}   # asked already, right after the search
-        needs = [{"n": n, "query": (r.get("photo") if r.get("people") else r.get("stock")) or r.get("stock") or r["visual"][:80],
+        needs = [{"n": n, "query": (r.get("photo") if r.get("people") else "") or (vl.queries_of(r) or [""])[0],
                   "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in asked
                  if str(n) not in early["requests"]]
         vid = time.strftime("%Y%m%d_%H%M%S")
