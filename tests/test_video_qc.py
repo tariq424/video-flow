@@ -27,7 +27,8 @@ def test_verdict_from_field_notes_or_none():
 def test_request_has_the_checks_and_nothing_personal():
     e = kx.qc_request("qc_1_s14", r"F:\x\scene_14.mp4", "a man at a desk, 16:9", "He typed.", "phones", ["Sam Altman"])
     assert e["kind"] == "video_qc" and e["clip_path"].endswith("scene_14.mp4") and e["avoid"] == "phones"
-    for word in ("main subject", "avoid list", "contradicts", "real, known person", "Sam Altman", "PASS", "REJECT"):
+    for word in ("PROMPT CORRECTNESS", "near enough is a PASS", "wrong subject", "wrong person", "avoid-list",
+                 "final judge", "notes", "Sam Altman", "PASS", "REJECT"):
         assert word in e["ask"]
     assert "@" not in json.dumps(e)
 
@@ -46,7 +47,7 @@ def test_ask_waits_for_the_result_file(tmp_path, monkeypatch):
         return type("R", (), {"returncode": 0, "stderr": ""})()
 
     monkeypatch.setattr(kx, "_git", git)
-    v, why, secs = kx.qc_ask("qc_j_s03", "F:/c.mp4", "a chat app", timeout_s=5, every=0.01)
+    v, why, secs, extra = kx.qc_ask("qc_j_s03", "F:/c.mp4", "a chat app", timeout_s=5, every=0.01)
     assert (v, why) == ("REJECT", "terminal, not a chat app")
     req = json.loads((tmp_path / "stock_requests" / "qc_j_s03.json").read_text())
     assert req["requests"][0]["kind"] == "video_qc" and "push" in pushes
@@ -56,7 +57,7 @@ def test_ask_timeout_is_no_verdict(tmp_path, monkeypatch):
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(kx, "REPO", tmp_path)
     monkeypatch.setattr(kx, "_git", lambda *a, **k: type("R", (), {"returncode": 0, "stderr": ""})())
-    v, why, _ = kx.qc_ask("qc_j_s04", "F:/c.mp4", "x", timeout_s=0.05, every=0.01)
+    v, why, *_ = kx.qc_ask("qc_j_s04", "F:/c.mp4", "x", timeout_s=0.05, every=0.01)
     assert v is None and "timeout" in why
 
 
@@ -183,8 +184,9 @@ def test_busy_lock_is_not_a_miss(tmp_path, monkeypatch):
 def test_real_footage_may_show_the_named_person_but_an_ai_clip_may_not():
     real = kx.qc_request("r", "c.mp4", "p", people=["Sam Altman"], real=True)
     ai = kx.qc_request("a", "c.mp4", "p", people=["Sam Altman"], real=False)
-    assert real["clip_kind"] == "real" and "other than Sam Altman" in real["ask"]
-    assert ai["clip_kind"] == "ai" and "Sam Altman included" in ai["ask"] and "other than" not in ai["ask"]
+    assert real["clip_kind"] == "real" and "known or famous person in it is fine" in real["ask"]
+    assert "a different person shown is a wrong person" in real["ask"]
+    assert ai["clip_kind"] == "ai" and "Sam Altman included" in ai["ask"] and "is fine (GREEN)" not in ai["ask"]
     assert "ANY recognisable real, known person is a REJECT" in kx.qc_request("b", "c.mp4", "p")["ask"]
 
 
@@ -323,3 +325,37 @@ def test_waiting_behind_stock_moves_the_deadline_on(tmp_path):
     finally:
         vqc.time.time = real_time
     assert recs == [] and "not checked - past its deadline" in json.loads((tmp_path / "video_qc.json").read_text())[-1]["reason"]
+
+
+# ---- Tariq's QC criteria ruling, 2026-12-16 (koda_notes/qc_criteria_override.md) -----------------------------------
+D563 = {"schema": "stock-result/1", "request_id": "qc_live20261216_s36", "status": "delivered", "verdict": "REJECT",
+        "reason": "The clip shows a developer facing a large desktop monitor displaying green terminal code and a red "
+                  "rectangular notification. The prompt required a laptop displaying rounded message bubbles, a "
+                  "conversation sidebar, and a glowing bottom input bar, none of which are visible.",
+        "notes": "D563: ChatGPT REJECT"}
+
+
+def test_d563_reply_reads_whole_and_keeps_kodas_notes():
+    v, why = kx.qc_verdict(D563)
+    insp = vqc.Inspector("J", ask=lambda *a, **k: (v, why, 17, {"notes": D563["notes"]}), log=lambda m: None)
+    r = insp.check({"n": 36, "clip": "c", "real": True, "source": "stock"})
+    assert r["verdict"] == "REJECT" and not r["reason_missing"] and r["reason"].startswith("The clip shows a developer")
+    assert r["koda_notes"] == "D563: ChatGPT REJECT" and "overridden" not in r and r["clip_kind"] == "real"
+
+
+def _one(reason, real):
+    return vqc.Inspector("J", ask=lambda *a, **k: ("REJECT", reason, 9), log=lambda m: None).check(
+        {"n": 1, "clip": "c", "real": real})
+
+
+def test_a_known_person_in_real_footage_is_green_but_never_in_an_ai_clip():
+    famous = "The clip clearly shows a recognisable real person, a famous public figure, at a podium."
+    r = _one(famous, real=True)
+    assert r["verdict"] == "PASS" and r["overridden"] == "REJECT" and r["reason"].startswith("GREEN")
+    assert _one(famous, real=False)["verdict"] == "REJECT"                       # AI-made: the people rule stands
+
+
+def test_wrong_person_or_subject_is_still_a_reject_on_real_footage():
+    assert _one("The prompt asks for Trump in a suit; the clip shows a different man, a recognisable actor, in the same attire.",
+                real=True)["verdict"] == "REJECT"
+    assert _one("A high-school diploma is shown instead of a building certificate.", real=True)["verdict"] == "REJECT"
