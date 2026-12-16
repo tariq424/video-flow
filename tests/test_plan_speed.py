@@ -48,3 +48,4 @@ def test_parts_are_written_side_by_side_in_order(monkeypatch):
     assert [r["name"] for r in out["references"]] == ["Sam Altman"]         # one shared reference, not two
     assert "OPENS the video" in notes[1] and "ENDS the video" in notes[4]
     assert "continues straight on from part 1 (\"P1\"" in notes[2]          # neighbours known from the outline
+    assert "leads into part 2 (\"P2\")" in notes[1] and "leads into part" not in notes[4]   # no mini-wrap mid-video

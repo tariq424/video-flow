@@ -326,6 +326,10 @@ def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, r
             pos = (f"This part continues straight on from part {k - 1} (\"{str(prev.get('title') or '')}\": "
                    f"{str(prev.get('covers') or '')[:300]}) - no new opening hook, no greeting, no recap. ")
             pos += "This part ENDS the video with a satisfying close.\n" if k == len(parts) else "It does not end the video.\n"
+        if k < len(parts):   # 2026-12-15 live test: parts written apart each closed on "The lesson is clear: ..."
+            nxt = parts[k]
+            pos += (f"End this part on a line that leads into part {k + 1} (\"{str(nxt.get('title') or '')}\") - never a "
+                    "summary, moral or \"the lesson is clear\" line.\n")
         pos += ("Recurring characters, places and objects: name each one exactly as the outline and the research notes "
                 "do (full proper name), so other parts written at the same time use the same name.\n")
         note = PART_NOTE.format(k=k, n=len(parts), title=title, outline=outline, part=str(part.get("title") or ""),
