@@ -644,10 +644,21 @@ MOOD_POSE = {"dramatic", "moody", "emotional", "sad", "happy", "joyful", "myster
              "vibe", "feeling", "concept", "abstract", "background", "scene", "view"}
 
 
+# Grok Bot's #51 review (a Studio line about hummingbirds "in brief bursts like a kestrel" showed a kestrel): a query
+# is the line's main subject, never an example or a contrast from it - everything from the comparison on is cut.
+COMPARE = re.compile(r"\b(like|unlike|as \w+ as|compared (to|with)|than|similar to|resembling|the way|just as)\b.*$", re.I)
+LEAD_SETTING = re.compile(r"^\s*(in|at|on|inside|outside|under|over|during|across|beside|near|from)\b[^,]{0,80},\s*", re.I)
+
+
 def clean_query(q):
     """One search phrase -> subject + action (+ setting), at most QUERY_MAX_WORDS content words; '' when nothing but
-    style, pose or mood words is left (such a query is dropped)."""
+    style, pose or mood words is left (such a query is dropped). A comparison is cut off; a leading setting clause
+    ("In a sunlit garden, ...") is moved behind, so the cap never drops the subject."""
     t = STYLE_WORDS.sub(" ", str(q or ""))
+    lead = LEAD_SETTING.match(t)
+    if lead:
+        t = t[lead.end():] + " " + lead.group(0).rstrip(", ")
+    t = COMPARE.sub("", t)
     words = [w for w in re.findall(r"[A-Za-z0-9'-]+", t) if w.lower() not in _STOP and w.strip("-'")]
     if not [w for w in words if w.lower() not in MOOD_POSE]:
         return ""

@@ -44,3 +44,22 @@ def test_the_search_rungs_and_koda_use_the_cleaned_queries(monkeypatch, tmp_path
     import topic_video as tv
     assert tv._clean_queries(["hummingbird hovering feeder, cinematic", "moody"]) == ["hummingbird hovering feeder"]
     assert tv._clean_queries([], "pelican diving ocean") == ["pelican diving ocean"]
+
+
+def test_a_comparison_in_the_line_never_becomes_the_subject():
+    """Grok Bot's #51 review: 'brief bursts like a kestrel' showed a kestrel in the Studio."""
+    assert vl.clean_query("hummingbird darting brief bursts like a kestrel") == "hummingbird darting brief bursts"
+    assert vl.clean_query("honeybee foraging flower unlike wasps") == "honeybee foraging flower"
+    assert vl.clean_query("tiny egg nest as big as a dime") == "tiny egg nest"
+    q = vl.queries_of({"visual": "A hummingbird darting between flowers in brief bursts, like a kestrel hovering over a field"})
+    assert q[0].split()[0] == "hummingbird" and "kestrel" not in q[0]
+    import topic_video as tv
+    assert "never an example or contrast" in tv.SPLIT
+
+
+def test_the_word_cap_never_drops_the_subject():
+    q = vl.clean_query("In a quiet sunlit cottage garden at the edge of an old village, a hummingbird hovers at a feeder")
+    assert q.split()[0] == "hummingbird" and len(q.split()) <= vl.QUERY_MAX_WORDS
+    q = vl.queries_of({"visual": "Cinematic close-up of a hummingbird hovering at a red feeder in a sunlit cottage garden "
+                                 "at dawn with dew on the leaves and mountains far behind"})
+    assert q[0].split()[0] == "hummingbird" and "hovering" in q[0]

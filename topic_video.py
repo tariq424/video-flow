@@ -574,7 +574,10 @@ For EACH shot, in the same order:
   show the same thing (a stock library matches words). Each is the SUBJECT plus its main ACTION, plus the SETTING when
   it matters: ["pianist playing grand piano stage", "pianist playing piano concert hall", "classical piano concert"],
   ["hummingbird hovering feeder", "hummingbird drinking flower", "hummingbird flying"]; 2-6 words each; never a style,
-  camera or mood word (cinematic, close-up, dramatic), never a pose or mood on its own, never a person's name.
+  camera or mood word (cinematic, close-up, dramatic), never a pose or mood on its own, never a person's name. The
+  subject is the LINE'S MAIN SUBJECT, named first - never an example or contrast the line uses ("darts in brief bursts
+  like a kestrel" -> hummingbird, not kestrel; "unlike bees", "as big as a dime" are never the subject). The same holds
+  for the "visual": it shows the main subject, never the thing it is compared with.
 - "avoid": what a search or a picture maker could wrongly show for this shot, a few words ("modern cars, smartphones,
   a cartoon"), or "".
 - "photo": a real person's full name, or an event and year, to find an archive photo; "" if none.
