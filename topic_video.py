@@ -1279,6 +1279,35 @@ def swap_pool(t, srow, ladder, meta, left_now, pool):
     return still
 
 
+YT_LINK = re.compile(r"(?:https?://)?(?:www\.|m\.)?(?:youtube\.com/(?:watch\?(?:[^\s#]*?&)?v=|shorts/|live/|embed/)|"
+                     r"youtu\.be/)([A-Za-z0-9_-]{11})")
+
+
+def _oembed(url):
+    """YouTube's public oEmbed -> {"title", "author_name"} or {}; no key, nothing personal sent."""
+    import urllib.parse
+    import urllib.request
+    try:
+        q = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+        with urllib.request.urlopen(urllib.request.Request(q, headers={"User-Agent": "video-factory"}), timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return {}
+
+
+def source_video_credits(text, fetch=_oembed):
+    """Grok Bot's ruling 2026-12-16 (Tariq's credit issue): a topic or script that links a YouTube video is BASED on
+    it, so the description credits it: 'Based on "<title>" by <channel> - <link>'. One line per video, in order."""
+    out = []
+    for vid in dict.fromkeys(YT_LINK.findall(str(text or ""))):
+        url = f"https://www.youtube.com/watch?v={vid}"
+        o = fetch(url) or {}
+        title, who = str(o.get("title") or "").strip(), str(o.get("author_name") or "").strip()
+        out.append(f'Based on "{title}" by {who} - {url}' if title and who
+                   else f'Based on "{title}" - {url}' if title else f"Based on this video - {url}")
+    return out
+
+
 def _qc_info(shot_of, rows, n):
     """(avoid, named people) of beat n, from the plan - for the video inspector."""
     s = next((r for r in rows if r["n"] == n), None)
@@ -2159,6 +2188,10 @@ def cmd_visuals(target):
     (t / "ladder.json").write_text(json.dumps({str(k): v for k, v in sorted(ladder.items())}, indent=1), encoding="utf-8")
     # every scene IN this video is credited, also those picked by an earlier run (2026-12-07: a rebuild lost them)
     credits = [(meta.get(s["asset"]) or {}).get("credit") for s in rows if (meta.get(s["asset"]) or {}).get("credit")] + credits
+    based = source_video_credits(p.get("topic"))   # a video the script was written from is credited first
+    if based:
+        log("credit: " + "; ".join(based))
+    credits = based + credits
     (t / "credits.txt").write_text("\n".join(dict.fromkeys(credits)) + ("\n" if credits else ""), encoding="utf-8")
     by_src = {}
     for s in rows:
