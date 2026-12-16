@@ -135,13 +135,14 @@ class Inspector:
             ask_batch = kx.qc_batch_ask
         self.job_id, self.mode, self.timeout_s, self.ask, self.log = job_id, mode, int(timeout_s), ask, log
         self.ask_batch = ask_batch
+        self.single = None   # why batches were given up for this job (Koda does not answer them yet)
         self.stop = stop   # anything with is_set(): the background run's stop file
         self.fails, self.off, self.records, self.batches = 0, None, [], []
 
     def check_batch(self, items):
         """Up to 4 items in one message -> their records (also kept in self.records). A batch with no parsed verdict
         counts as one failure towards the off switch; a clip without a parsed line is "(no reason given)"."""
-        if self.ask_batch is None:
+        if self.ask_batch is None or self.single:
             return [self.check(x) for x in items]
         import koda_exchange as kx
         items = items[:kx.QC_BATCH_MAX]
@@ -177,6 +178,14 @@ class Inspector:
                     r.update(verdict=None, reason="(no reason given)", reason_missing=True)
                 else:
                     r["reason"] = str(why)[:300]
+            if not got and len(self.batches) == 1 and self.ask is None:
+                # Grok Bot 2026-12-16: Koda may not know batches yet - the FIRST batch giving nothing switches this
+                # job to single video_qc asks (the next job tries batches again); its clips are asked singly now
+                import koda_exchange as kx2
+                self.single = f"the first batch gave no verdict ({str(why)[:100]})"
+                self.log(f"VIDEO QC: BATCHES OFF FOR THIS JOB - {self.single}; one clip per message from here on")
+                self.ask = kx2.qc_ask
+                return [self.check(x) for x in items]
             if got:
                 self.fails = 0
             else:

@@ -469,3 +469,30 @@ def test_a_result_file_with_a_bom_parses(tmp_path, monkeypatch):
     monkeypatch.setattr(kx, "_git", git)
     got, raw, secs, why = kx.qc_batch_ask("qc_J_b01", [{"n": 5, "clip": "c"}], timeout_s=5, every=0.01)
     assert got == {"s05": ("PASS", "right subject, fits")} and why == ""
+
+
+def test_first_batch_with_no_verdict_falls_back_to_single_asks_for_this_job_only(monkeypatch):
+    singles, batches = [], []
+    monkeypatch.setattr(kx, "qc_ask", lambda rid, *a, **k: singles.append(rid) or ("PASS", "fits the line", 15, {}))
+
+    def ask_batch(rid, items, **k):
+        batches.append(rid)
+        return {}, "", 30, "error: unknown kind video_qc_batch"
+
+    logs = []
+    insp = vqc.Inspector("J", ask_batch=ask_batch, log=logs.append)
+    first = insp.check_batch([{"n": 1, "clip": "a"}, {"n": 2, "clip": "b"}])
+    later = insp.check_batch([{"n": 3, "clip": "c"}])
+    assert [r["verdict"] for r in first + later] == ["PASS"] * 3 and batches == ["qc_J_b01"]
+    assert singles == ["qc_J_s01", "qc_J_s02", "qc_J_s03"] and insp.single and any("BATCHES OFF" in m for m in logs)
+    nxt = vqc.Inspector("J2", ask_batch=ask_batch, log=lambda m: None)   # the next job tries batches again
+    assert nxt.single is None and nxt.ask is None
+
+
+def test_the_off_switch_resets_with_the_next_job():
+    dead = lambda rid, items, **k: ({}, "", 1, "timeout")
+    insp = vqc.Inspector("J", ask=lambda *a, **k: (None, "timeout", 1), log=lambda m: None)
+    for n in range(3):
+        insp.check({"n": n, "clip": "c"})
+    assert insp.off
+    assert vqc.Inspector("J2", ask_batch=dead, log=lambda m: None).off is None
