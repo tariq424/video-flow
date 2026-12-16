@@ -1210,6 +1210,34 @@ def run_flow(t, p, rows, meta):
 
 
 # ------------------------------------------------------------------ visuals: ladder first, Flow last
+def swap_pool(t, srow, ladder, meta, left_now, pool):
+    """Grok Bot's review 2026-12-15: a batch picture the judge rejected for its own shot may be another batch
+    shot's picture (ImageBot answered out of order) - it is tried for the batch's other rejected shots before it
+    is thrown away. -> the shots still without a picture."""
+    spare = {n: f for n, f in pool.items() if n in {x[0] for x in left_now}}
+    still = []
+    with vl.vision_session("imagebot swap"):
+        for it in left_now:
+            n, sc, _ = it
+            placed = False
+            for owner, f in list(spare.items()):
+                if owner == n or not Path(f).is_file():
+                    continue
+                dest = t / srow[n]["asset"]
+                shutil.copyfile(f, dest)
+                vl.TRACE = ladder[n]["tried"]
+                if vl.ai_check(sc, dest, f"imagebot (the picture made for shot {owner})"):
+                    meta[srow[n]["asset"]] = {"prompt_hash": srow[n]["hash"], "source": "imagebot", "ts": now()}
+                    spare.pop(owner)
+                    placed = True
+                    break
+            if not placed:
+                still.append(it)
+    for f in pool.values():
+        Path(f).unlink(missing_ok=True)
+    return still
+
+
 def imagebot_turns(shots, cap, used):
     """Which of these shots may ask ImageBot -> {shot: True/False}. The cap (imagebot_max) counts over the whole
     video: ai_batch runs once for the AI rungs and again for shots Flow did not deliver, and a shot is never counted
@@ -1729,7 +1757,7 @@ def cmd_visuals(target):
             for n, sc, _ in left:
                 if not turns[n]:
                     ladder[n]["tried"].append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
-            got = {}
+            got, pool = {}, {}
             if c.get("imagebot_batch", True) and len(asks) > 1:
                 # Grok Bot's review 2026-12-15: up to 8 shots in ONE ImageBot message instead of one message (~70 s) each
                 for i in range(0, len(asks), vl.IMAGEBOT_BATCH_MAX):
@@ -1741,8 +1769,11 @@ def cmd_visuals(target):
                     vl.TRACE = trail = []
                     ib_used[0] += len(chunk)
                     got.update(vl.imagebot_batch_make(chunk))
-                    for n, _, _ in chunk:   # the batch's lines go into every shot's trail it covered
+                    for n, _, part in chunk:   # the batch's lines go into every shot's trail it covered
                         ladder[n]["tried"].extend(trail)
+                        if got.get(n):   # a copy, in case the judge says it fits ANOTHER shot of the batch
+                            pool[n] = stage / f"scene_{n:02d}_imagebot_pool.jpg"
+                            shutil.copyfile(part, pool[n])
             else:
                 for n, sc, part in asks:
                     vl.TRACE = ladder[n]["tried"]
@@ -1757,6 +1788,8 @@ def cmd_visuals(target):
                 part = stage / f"scene_{n:02d}_imagebot.jpg"
                 made.append(promote((n, sc, None), part if got.get(n) else None))
             left = check_all(made, "imagebot", "imagebot")
+            if pool:
+                left = swap_pool(t, srow, ladder, meta, left, pool)
         for n, sc, real in left:
             s = srow[n]
             vl.TRACE = ladder[n]["tried"]

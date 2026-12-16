@@ -68,3 +68,24 @@ def test_batch_timeouts_turn_imagebot_off(monkeypatch, tmp_path):
     assert "two timeouts" in vl.IMAGEBOT_OFF
     vl.IMAGEBOT_OFF = None
     vl._IMAGEBOT_MISSES[0] = 0
+
+
+def test_a_rejected_batch_picture_is_tried_for_the_other_rejected_shots(monkeypatch, tmp_path):
+    import contextlib
+    import topic_video as tv
+    pool = {}
+    for n, colour in ((3, "ship"), (7, "port"), (9, "storm")):   # ImageBot put the port picture first, the ship second
+        pool[n] = tmp_path / f"pool_{n}.jpg"
+        pool[n].write_text({3: "port", 7: "ship", 9: "nothing"}[n], encoding="utf-8")
+    srow = {n: {"asset": f"scene_{n:02d}.jpg", "hash": f"h{n}"} for n in (3, 7, 9)}
+    ladder = {n: {"tried": []} for n in (3, 7, 9)}
+    meta = {}
+    wants = {3: "ship", 7: "port", 9: "storm"}
+    monkeypatch.setattr(tv.vl, "vision_session", lambda d: contextlib.nullcontext())
+    monkeypatch.setattr(tv.vl, "ai_check", lambda sc, dest, label: Path(dest).read_text(encoding="utf-8") == wants[sc["n"]])
+    left = [(n, {"n": n}, None) for n in (3, 7, 9)]
+    still = tv.swap_pool(tmp_path, srow, ladder, meta, left, pool)
+    assert [x[0] for x in still] == [9]                                   # nothing in the batch shows the storm
+    assert meta["scene_03.jpg"]["source"] == "imagebot" and meta["scene_07.jpg"]["source"] == "imagebot"
+    assert (tmp_path / "scene_03.jpg").read_text(encoding="utf-8") == "ship"
+    assert not any(Path(f).exists() for f in pool.values())               # the pool is cleaned up
