@@ -1240,7 +1240,43 @@ def _stage_take(t, s, clip, meta):
         _set_video_tag(t, n, True)
     _, rows_now = _rows(t)
     sv = next(r for r in rows_now if r["n"] == n)
-    return fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, Path(clip).read_bytes(), "stage")
+    ok = fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, Path(clip).read_bytes(), "stage")
+    if ok:
+        meta[sv["asset"]]["fit"] = stage_fit(t, s, clip)
+    return ok
+
+
+UNCHECKED = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit",
+             "card": "every picture rung failed - a plain lit card"}
+
+
+def review_reason(rec):
+    """A scene's meta record -> why its picture needs the owner's review, or None (review VF-R03). A STAGE clip the
+    judge passed (stage_fit) needs none; one it did not pass says why."""
+    src = rec.get("source")
+    if src not in UNCHECKED:
+        return None
+    fit = rec.get("fit") if src == "stage" else None
+    if fit:
+        return None if fit.get("ok") else f"a 3D scene the judge did not pass: {fit.get('why', '')}"[:220]
+    return UNCHECKED[src]
+
+
+def stage_fit(t, s, clip):
+    """Grok Bot's review 2026-12-15: a STAGE scene was listed for review only as 'not checked for fit'. Its clip is now
+    looked at like a stock clip (4-frame sheet, vision model + judge). The clip is KEPT either way - it is already the
+    last good medium for this shot - but the verdict decides whether it still needs the owner's review.
+    -> {"ok": bool, "why": str}"""
+    sheet = Path(t) / "topic_tmp" / f"stage_fit_{s['n']:02d}.jpg"
+    try:
+        sheet.parent.mkdir(parents=True, exist_ok=True)
+        if not vl.clip_sheet(clip, vl.clip_duration(clip), sheet):
+            return {"ok": False, "why": "no frames could be read"}
+        ok, why = vl.check(sheet, s["narration"], s.get("prompt", ""), clip=True, labels_ok=True)   # labels are by design
+    except Exception as e:
+        ok, why = False, f"check failed ({type(e).__name__}: {str(e)[:80]})"
+    vl.log(f"    stage fit: {why}")
+    return {"ok": bool(ok), "why": str(why)[:200]}
 
 
 def _stage_ahead(t, p, flow_rows, meta):
@@ -1910,11 +1946,8 @@ def cmd_visuals(target):
     log(f"visuals by source: {by_src}; Veo clips made: {made_video} (today {veo_today(t)[0]} of {daily})")
     # review VF-R03 (2026-12-14): a picture no judge passed is never silently "done" - the unchecked stand-in, and a
     # STAGE scene (it is checked for drawing something, not for showing the right thing), are listed for review
-    unchecked = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit",
-                 "card": "every picture rung failed - a plain lit card"}
-    review = [{"scene": s["n"], "source": (meta.get(s["asset"]) or {}).get("source"),
-               "why": unchecked[(meta.get(s["asset"]) or {}).get("source")]}
-              for s in rows if (meta.get(s["asset"]) or {}).get("source") in unchecked]
+    review = [{"scene": s["n"], "source": (meta.get(s["asset"]) or {}).get("source"), "why": review_reason(meta.get(s["asset"]) or {})}
+              for s in rows if review_reason(meta.get(s["asset"]) or {})]
     (t / "review_needed.json").write_text(json.dumps(review, indent=1), encoding="utf-8")
     for r in review:
         ladder.setdefault(r["scene"], {"tried": []})["review"] = r["why"]
