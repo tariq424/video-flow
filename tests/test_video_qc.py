@@ -142,7 +142,8 @@ def test_shadow_and_off_do_nothing_in_the_enforce_pass(monkeypatch):
 
 
 def test_settings_default_to_shadow_and_no_imagebot_cap():
-    assert tv.DEFAULTS["video_qc_mode"] == "shadow" and tv.DEFAULTS["video_qc_timeout_s"] == 180
+    assert tv.DEFAULTS["video_qc_mode"] == "shadow" and tv.DEFAULTS["video_qc_timeout_s"] == 720
+    assert tv.DEFAULTS["video_qc_enforce_timeout_s"] == 180
     assert tv.DEFAULTS["imagebot_max"] is None
 
 
@@ -238,3 +239,58 @@ def test_a_new_background_run_stops_the_old_one(tmp_path, monkeypatch):
     assert (j1.parent / "STOP").is_file() and not (j2.parent / "STOP").exists() and len(started) == 2
     job = json.loads(j2.read_text())
     assert job["factory_job"] == "F1" and job["deadline"] > time.time() and job["items"][0]["clip"].endswith("scene_02.mp4")
+
+
+# ---- D561 follow-ups (Grok Bot, 2026-12-16) ------------------------------------------------------------------------
+D561 = ("<one-line reason>. Show more Copy message Share prompt Edit message Visualizing Video Frames Across Timeline "
+        "ChatGPT can make mistakes. Check important info. Latest response Add files and more Ask ChatGPT")
+
+
+def test_page_chrome_is_cut_and_a_bare_placeholder_is_reason_missing():
+    assert vqc.clean_reason(D561) == ("(no reason given)", True)
+    assert vqc.clean_reason("REJECT: a terminal with Access Denied, not a chat app. Copy message Share") == \
+        ("REJECT: a terminal with Access Denied, not a chat app", False)
+    assert vqc.clean_reason("The phone on the table is on the avoid list") == ("The phone on the table is on the avoid list", False)
+
+
+def test_raw_reply_is_kept_and_bare_verdicts_are_not_counted():
+    insp = vqc.Inspector("J", ask=lambda *a, **k: ("REJECT", D561, 570), log=lambda m: None)
+    r = insp.check({"n": 36, "clip": "c"})
+    assert r["verdict"] == "REJECT" and r["reason_missing"] and r["raw"].startswith("<one-line reason>")
+    assert "1 verdict(s) without a reason (not counted)" in vqc.summary(insp.records) and "0 REJECT" in vqc.summary(insp.records)
+    t = vqc.Inspector("J", ask=lambda *a, **k: (None, "timeout after 720 s", 720), log=lambda m: None).check({"n": 1, "clip": "c"})
+    assert t["reason"] == "timeout after 720 s" and not t["reason_missing"]
+
+
+def test_checks_wait_behind_open_stock_asks(tmp_path):
+    waits = iter([["factory_x_s01"], ["factory_x_s01"], []])
+    slept = []
+    assert vqc.wait_turn(vqc.StopFile(tmp_path), time.time() + 99, lambda m: None, lambda: next(waits), sleep=slept.append)
+    assert len(slept) == 2
+    vqc.StopFile(tmp_path).set("newer run")
+    assert not vqc.wait_turn(vqc.StopFile(tmp_path), time.time() + 99, lambda m: None, lambda: ["s"], sleep=slept.append)
+
+
+def test_a_stop_while_waiting_records_the_scene_it_was_waiting_for(tmp_path):
+    asked = []
+
+    def pending():
+        vqc.StopFile(tmp_path).set("a newer run started")
+        return ["factory_x_s01"]
+
+    recs = vqc.run_job(_job(tmp_path, n_items=2), ask=lambda *a, **k: asked.append(1), log=lambda m: None,
+                       ended=lambda j: False, pending=pending)
+    assert recs == [] and not asked
+    assert [r["n"] for r in json.loads((tmp_path / "video_qc.json").read_text())] == [1, 2]
+
+
+def test_stock_open_lists_unanswered_stock_asks_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(kx, "REPO", tmp_path)
+    (tmp_path / "stock_requests").mkdir()
+    (tmp_path / "stock_results").mkdir()
+    (tmp_path / "stock_requests" / "factory_V.json").write_text(json.dumps({"requests": [
+        {"request_id": "factory_V_s01"}, {"request_id": "factory_V_s02"}]}))
+    (tmp_path / "stock_requests" / "qc_J_s03.json").write_text(json.dumps({"requests": [{"request_id": "qc_J_s03", "kind": "video_qc"}]}))
+    (tmp_path / "stock_results" / "factory_V_s02.json").write_text("{}")
+    assert kx.stock_open() == ["factory_V_s01"]
+    assert kx.stock_open(now=time.time() + 5000) == []        # an old ask Koda never answered does not block forever

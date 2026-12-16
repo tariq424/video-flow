@@ -49,7 +49,8 @@ DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "s
             "max_references": 6, "wait_minutes_per_message": 25, "cloudflare_account_id": "",
             "max_explainers": None,   # owner 2026-12-14: no cap on 3D scenes (None = every scene that fits; 0 = off)
             "imagebot_enabled": True, "imagebot_max": None, "imagebot_batch": True,   # owner 2026-12-16: no count caps (None = no cap)
-            "video_qc_mode": "shadow", "video_qc_timeout_s": 180}   # Koda video inspector: off | shadow | enforce
+            "video_qc_mode": "shadow", "video_qc_timeout_s": 720,   # Koda video inspector: off | shadow | enforce
+            "video_qc_enforce_timeout_s": 180}   # Grok Bot 2026-12-16: Koda took ~9.5 min (D561); shadow waits, enforce must not
 REF_PREFIX = "REF "
 
 
@@ -1298,7 +1299,7 @@ def video_qc_enforce(t, p, meta, ladder, job_id, shot_of, ai_batch, climbed, ins
     items = vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n))
     if not items:
         return set()
-    insp = inspector or vqc.Inspector(job_id, "enforce", c.get("video_qc_timeout_s", 180), log=log)
+    insp = inspector or vqc.Inspector(job_id, "enforce", c.get("video_qc_enforce_timeout_s", 180), log=log)
     log(f"video QC (enforce): {len(items)} clip(s), one at a time")
     rejected = []
     for x in items:
@@ -2186,7 +2187,7 @@ def cmd_visuals(target):
         items = [x for x in vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n), [r["scene"] for r in review])
                  if x["n"] not in qc_done]
         try:
-            vqc.start_shadow(t, qc_job, items, c.get("video_qc_timeout_s", 180), log=log)
+            vqc.start_shadow(t, qc_job, items, c.get("video_qc_timeout_s", 720), log=log)
         except Exception as e:   # the inspector never stops a job
             log(f"video QC: not started ({type(e).__name__}: {str(e)[:120]})")
     log("__VISUALS_DONE__")
