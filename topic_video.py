@@ -1326,17 +1326,19 @@ def video_qc_enforce(t, p, meta, ladder, job_id, shot_of, ai_batch, climbed, ins
     if vqc.mode_of(c) != "enforce":
         return set()
     text, rows = _rows(t)
-    items = vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n))
+    items = [x for x in vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n),
+                                     trail=lambda n: (ladder.get(n) or {}).get("tried") or [], clips_only=True) if x["check"]]
     if not items:
         return set()
     insp = inspector or vqc.Inspector(job_id, "enforce", c.get("video_qc_enforce_timeout_s", 180), log=log)
     log(f"video QC (enforce): {len(items)} clip(s), one at a time")
     rejected = []
-    for x in items:
-        rec = insp.check(x)
-        ladder.setdefault(x["n"], {"tried": []})["tried"].append(vqc.trail_line(rec))
-        if rec["verdict"] == "REJECT":
-            rejected.append(x["n"])
+    import koda_exchange as kx
+    for i in range(0, len(items), kx.QC_BATCH_MAX):   # up to 4 clips per message (speed spec item 2)
+        for rec in insp.check_batch(items[i:i + kx.QC_BATCH_MAX]):
+            ladder.setdefault(rec["n"], {"tried": []})["tried"].append(vqc.trail_line(rec))
+            if rec["verdict"] == "REJECT":
+                rejected.append(rec["n"])
     vqc.save(t, insp.records)
     if rejected:
         for n in rejected:   # the clip and its last frame go; the beat is a still beat that climbs the AI rungs
@@ -2274,7 +2276,8 @@ def _visuals(target):
         lm.report(t, p, [dict(s, shot=(sc[s["n"] - 1] if s["n"] - 1 < len(sc) else {}).get("shot")) for s in rows], meta)
     c = cfg(t)
     if vqc.mode_of(c) != "off":   # shadow (and enforce's late clips): checked in the background, the job goes on
-        items = [x for x in vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n), [r["scene"] for r in review])
+        items = [x for x in vqc.targets(rows, meta, t, lambda n: _qc_info(shot_of, rows, n), [r["scene"] for r in review],
+                                        trail=lambda n: (ladder.get(n) or {}).get("tried") or [])
                  if x["n"] not in qc_done]
         try:
             vqc.start_shadow(t, qc_job, items, c.get("video_qc_timeout_s", 720), log=log)

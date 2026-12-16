@@ -118,7 +118,7 @@ def test_enforce_reject_drops_the_clip_and_climbs(tmp_path, monkeypatch):
             {"n": 2, "asset": "scene_02.mp4", "prompt": "a court", "narration": "y"}]
     for a in ("scene_01.mp4", "scene_02.mp4", "scene_01.jpg"):
         (tmp_path / a).write_bytes(b"x")
-    meta = {"scene_01.mp4": {"source": "stock"}, "scene_01.jpg": {"source": "video-frame"}, "scene_02.mp4": {"source": "koda"}}
+    meta = {"scene_01.mp4": {"source": "flow"}, "scene_01.jpg": {"source": "video-frame"}, "scene_02.mp4": {"source": "koda"}}
     tags, climbed, sent = [], set(), []
     monkeypatch.setattr(tv, "cfg", lambda t: {"video_qc_mode": "enforce", "video_qc_timeout_s": 5})
     monkeypatch.setattr(tv, "_rows", lambda t: ("", [dict(r, asset=r["asset"].replace(".mp4", ".jpg")) if r["n"] in tags
@@ -366,3 +366,133 @@ def test_a_bare_verdict_word_is_no_reason():
     for bare in ("REJECT", "PASS.", "Verdict: REJECT", "green"):
         assert vqc.clean_reason(bare) == ("(no reason given)", True), bare
     assert vqc.clean_reason("REJECT: a phone is the focus")[1] is False
+
+
+# ---- speed spec item 2: selection + batches of 4 (Grok Bot, 2026-12-16) --------------------------------------------
+def test_select_checks_risky_beats_and_skips_clean_real_stock():
+    sel = lambda **k: vqc.select(dict({"source": "stock", "real": True, "people": [], "partial": False}, **k))
+    assert sel() == (False, "real media, full fit, no person")
+    assert sel(people=["Sam Altman"])[0] and sel(partial=True)[0]
+    assert sel(source="flow", real=False)[1] == "AI-made" and sel(source="card", real=False)[1] == "a last-net stand-in"
+
+
+def test_targets_mark_a_related_pass_as_partial(tmp_path):
+    for a in ("scene_01.mp4", "scene_02.mp4", "scene_03.jpg"):
+        (tmp_path / a).write_bytes(b"x")
+    rows = [{"n": 1, "asset": "scene_01.mp4"}, {"n": 2, "asset": "scene_02.mp4"}, {"n": 3, "asset": "scene_03.jpg"}]
+    meta = {"scene_01.mp4": {"source": "stock"}, "scene_02.mp4": {"source": "stock"}, "scene_03.jpg": {"source": "bing"}}
+    trails = {1: ["stock pexels: ok (related) - a man"], 2: ["stock pexels: ok (fits) - a hummingbird"]}
+    got = {x["n"]: (x["check"], x["partial"]) for x in vqc.targets(rows, meta, tmp_path, lambda n: ("", []),
+                                                                   trail=lambda n: trails.get(n, []))}
+    assert got == {1: (True, True), 2: (False, False), 3: (True, False)}
+    assert [x["n"] for x in vqc.targets(rows, meta, tmp_path, lambda n: ("", []), clips_only=True)] == [1, 2]
+
+
+CHROME_REPLY = """View analysis Copy Feedback Read aloud Share
+s03 | REJECT | A terminal on a desktop monitor. The prompt asked for a chat app on a laptop. No chat bubbles.
+beat 7 | pass | Server racks with a red alert map, as asked.
+s09 | MAYBE | unsure
+garbage line
+s99 | PASS | not asked for"""
+
+
+def test_reply_lines_parse_per_beat_and_ignore_everything_else():
+    got = kx.parse_qc_lines(CHROME_REPLY, ["s03", "s07", "s09"])
+    assert set(got) == {"s03", "s07"} and got["s03"][0] == "REJECT" and got["s07"] == ("PASS", "Server racks with a red alert map, as asked.")
+
+
+def test_batch_request_labels_up_to_four_clips():
+    items = [{"n": k, "clip": f"F:/c{k}.mp4", "prompt": f"p{k}", "narration": f"line {k}", "real": k == 1} for k in range(1, 7)]
+    r = kx.qc_batch_request("qc_J_b01", items)
+    assert r["kind"] == "video_qc_batch" and [c["beat_id"] for c in r["clips"]] == ["s01", "s02", "s03", "s04"]
+    assert r["clips"][0]["clip_kind"] == "real" and r["clips"][1]["line"] == "line 2" and "<beat_id> | PASS or REJECT |" in r["ask"]
+
+
+def test_batch_records_parsed_unparsed_and_the_off_switch():
+    calls = []
+
+    def ask_batch(rid, items, **k):
+        calls.append(rid)
+        if len(calls) == 1:
+            return {"s01": ("REJECT", "A phone is the focus. Copy message Share")}, "raw", 40, ""
+        return {}, "", 720, "timeout after 720 s"
+
+    insp = vqc.Inspector("J", ask_batch=ask_batch, log=lambda m: None)
+    recs = insp.check_batch([{"n": 1, "clip": "a"}, {"n": 2, "clip": "b"}])
+    assert recs[0]["verdict"] == "REJECT" and recs[0]["reason"] == "A phone is the focus" and recs[0]["batch_secs"] == 40
+    assert recs[1]["verdict"] is None and recs[1]["reason"] == "(no reason given)"
+    for _ in range(3):
+        insp.check_batch([{"n": 3, "clip": "c"}])
+    assert insp.off and calls == ["qc_J_b01", "qc_J_b02", "qc_J_b03", "qc_J_b04"]
+    assert "off for this job" in insp.check_batch([{"n": 4, "clip": "d"}])[0]["reason"] and len(calls) == 4
+    s = vqc.summary(insp.records, insp.batches)
+    assert "1 REJECT" in s and "1 '(no reason given)'" in s and "4 batch(es)" in s
+
+
+def test_background_run_sends_batches_of_four_and_logs_skipped(tmp_path):
+    items = [{"n": k, "clip": "c", "prompt": "p", "check": k != 2, "why": "x"} for k in range(1, 8)]
+    jf = tmp_path / "job.json"
+    jf.write_text(json.dumps({"t": str(tmp_path), "job": "J", "timeout_s": 5, "ladder_mtime": None, "items": items}))
+    sent = []
+
+    def ask_batch(rid, its, **k):
+        sent.append([x["n"] for x in its])
+        return {kx.beat_id(x["n"]): ("PASS", "fits the line well") for x in its}, "", 20, ""
+
+    import video_qc as v
+    orig = v.Inspector.__init__
+
+    def init(self, *a, **k):
+        k.pop("ask", None)
+        orig(self, *a, ask_batch=ask_batch, **k)
+    v.Inspector.__init__ = init
+    try:
+        recs = v.run_job(jf, log=lambda m: None, ended=lambda j: False)
+    finally:
+        v.Inspector.__init__ = orig
+    assert sent == [[1, 3, 4, 5], [6, 7]] and len(recs) == 6
+    logged = json.loads((tmp_path / "video_qc.json").read_text())
+    assert [r["n"] for r in logged if r.get("skipped")] == [2]
+    assert "6 checked, 1 skipped" in (tmp_path / "DONE").read_text()
+
+
+def test_a_result_file_with_a_bom_parses(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(kx, "REPO", tmp_path)
+
+    def git(*a, **k):
+        if a[0] == "pull":
+            (tmp_path / "stock_results").mkdir(exist_ok=True)
+            (tmp_path / "stock_results" / "qc_J_b01.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(
+                {"schema": kx.RESULT, "status": "delivered", "reply": "s05 | PASS | right subject, fits"}).encode())
+        return type("R", (), {"returncode": 0, "stderr": ""})()
+    monkeypatch.setattr(kx, "_git", git)
+    got, raw, secs, why = kx.qc_batch_ask("qc_J_b01", [{"n": 5, "clip": "c"}], timeout_s=5, every=0.01)
+    assert got == {"s05": ("PASS", "right subject, fits")} and why == ""
+
+
+def test_first_batch_with_no_verdict_falls_back_to_single_asks_for_this_job_only(monkeypatch):
+    singles, batches = [], []
+    monkeypatch.setattr(kx, "qc_ask", lambda rid, *a, **k: singles.append(rid) or ("PASS", "fits the line", 15, {}))
+
+    def ask_batch(rid, items, **k):
+        batches.append(rid)
+        return {}, "", 30, "error: unknown kind video_qc_batch"
+
+    logs = []
+    insp = vqc.Inspector("J", ask_batch=ask_batch, log=logs.append)
+    first = insp.check_batch([{"n": 1, "clip": "a"}, {"n": 2, "clip": "b"}])
+    later = insp.check_batch([{"n": 3, "clip": "c"}])
+    assert [r["verdict"] for r in first + later] == ["PASS"] * 3 and batches == ["qc_J_b01"]
+    assert singles == ["qc_J_s01", "qc_J_s02", "qc_J_s03"] and insp.single and any("BATCHES OFF" in m for m in logs)
+    nxt = vqc.Inspector("J2", ask_batch=ask_batch, log=lambda m: None)   # the next job tries batches again
+    assert nxt.single is None and nxt.ask is None
+
+
+def test_the_off_switch_resets_with_the_next_job():
+    dead = lambda rid, items, **k: ({}, "", 1, "timeout")
+    insp = vqc.Inspector("J", ask=lambda *a, **k: (None, "timeout", 1), log=lambda m: None)
+    for n in range(3):
+        insp.check({"n": n, "clip": "c"})
+    assert insp.off
+    assert vqc.Inspector("J2", ask_batch=dead, log=lambda m: None).off is None

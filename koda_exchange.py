@@ -255,6 +255,100 @@ def qc_verdict(res):
     return (v or None), (why if v else f"no verdict in the answer ({why[:120]})")
 
 
+# Grok Bot's speed spec 2026-12-16, item 2: up to 4 clips per message, each labelled with its beat id and line, and
+# one fixed reply line per clip: "<beat_id> | PASS or REJECT | reason". Only those lines are read.
+QC_BATCH_KIND = "video_qc_batch"
+QC_BATCH_MAX = 4
+QC_LINE = re.compile(r"^\W*(?:beat\s*)?(s?\d{1,3})\s*\|\s*(PASS|REJECT)\s*\|\s*(.*?)\s*$", re.I | re.M)
+
+
+def beat_id(n):
+    return f"s{int(n):02d}"
+
+
+def qc_batch_request(rid, items):
+    """One message for up to QC_BATCH_MAX clips. items: [{n, clip, prompt, narration, avoid, people, real}]."""
+    clips = []
+    for x in items[:QC_BATCH_MAX]:
+        one = qc_request(f"{rid}_{beat_id(x['n'])}", x["clip"], x.get("prompt", ""), x.get("narration", ""),
+                         x.get("avoid", ""), x.get("people", ()), bool(x.get("real")))
+        clips.append({"beat_id": beat_id(x["n"]), "clip_path": one["clip_path"], "clip_kind": one["clip_kind"],
+                      "prompt": one["prompt"], "line": one["narration"], "avoid": one["avoid"],
+                      "people_named": one["people_named"], "criteria": one["ask"].split("VIDEO CHECK. ", 1)[-1]})
+    ask = (f"VIDEO CHECK, {len(clips)} clip(s) in ONE ChatGPT message. Attach every clip, each labelled with its "
+           "beat_id and line, and judge each one against its own prompt by its own criteria (in 'criteria'). You (Koda) "
+           "are the final judge. Answer with EXACTLY one line per clip and nothing else, in this form:\n"
+           "<beat_id> | PASS or REJECT | <2-3 sentences: what the clip shows, what the prompt asked for, the deciding "
+           "point>\nPut those lines in the stock-result/1 JSON's 'reply' (status 'delivered'), and ChatGPT's own "
+           "answer in 'notes'. Do not edit, move or delete the clips.")
+    return {"request_id": rid, "kind": QC_BATCH_KIND, "ask": ask, "clips": clips,
+            "deliver": "the stock-result/1 JSON with 'reply' (one line per clip)", "target_path": clips[0]["clip_path"] if clips else ""}
+
+
+def parse_qc_lines(text, beats):
+    """The fixed reply lines -> {beat_id: (verdict, reason)} for the asked beats only. A clip with no line that parses
+    is left out (the caller records it as "(no reason given)"); page chrome never reaches a reason (video_qc cleans)."""
+    want, out = set(beats), {}
+    for m in QC_LINE.finditer(str(text or "")):
+        b = m.group(1).lower()
+        b = b if b.startswith("s") else beat_id(int(b))
+        if b in want and b not in out:
+            out[b] = (m.group(2).upper(), m.group(3))
+    return out
+
+
+def qc_batch_ask(rid, items, timeout_s=720, every=15, stop=None):
+    """Ask Koda to check up to 4 clips in one message and wait -> ({beat_id: (verdict, reason)}, raw reply, secs, why).
+    An empty dict = no verdicts (timeout, error, nothing parsed): `why` says which. Never raises."""
+    t0 = time.time()
+    beats = [beat_id(x["n"]) for x in items[:QC_BATCH_MAX]]
+    try:
+        if not available():
+            return {}, "", 0.0, "the claude-exchange repo is not on this PC"
+        _git("pull", "--rebase", "--autostash")
+        out = REPO / "stock_requests" / f"{rid}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"schema": BATCH, "batch_id": rid, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "job_id": rid.rsplit("_b", 1)[0], "requests": [qc_batch_request(rid, items)]},
+                                  indent=1), encoding="utf-8")
+        _git("add", f"stock_requests/{out.name}")
+        _git("commit", "-m", f"video check {rid} ({len(beats)} clip(s))")
+        p = _git("push")
+        if p.returncode != 0:
+            _git("pull", "--rebase", "--autostash")
+            p = _git("push")
+        if p.returncode != 0:
+            return {}, "", round(time.time() - t0, 1), f"push failed ({(p.stderr or '')[:100]})"
+        rf = REPO / "stock_results" / f"{rid}.json"
+        while time.time() - t0 < timeout_s:
+            if stop is not None and stop.is_set():
+                return {}, "", round(time.time() - t0, 1), "stopped"
+            time.sleep(min(every, max(1, timeout_s - (time.time() - t0))))
+            try:
+                _git("pull", "--rebase", "--autostash", timeout=60)
+            except Exception:
+                pass
+            if not rf.is_file():
+                continue
+            try:
+                res = json.loads(rf.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                continue
+            if res.get("schema") != RESULT or res.get("status") not in ("delivered", "done", "ok"):
+                return {}, str(res.get("notes") or "")[:2000], round(time.time() - t0, 1), \
+                    f"{res.get('status')}: {str(res.get('notes') or res.get('error') or '')[:160]}"
+            raw = "\n".join(str(res.get(k) or "") for k in ("reply", "reason") if res.get(k))
+            got = parse_qc_lines(raw, beats)
+            for v in res.get("verdicts") or []:   # a structured answer is read too
+                b = str(v.get("beat_id") or "").lower()
+                if b in beats and b not in got and str(v.get("verdict") or "").upper() in ("PASS", "REJECT"):
+                    got[b] = (str(v["verdict"]).upper(), str(v.get("reason") or ""))
+            return got, raw[:4000], round(time.time() - t0, 1), "" if got else "no reply line parsed"
+        return {}, "", round(time.time() - t0, 1), f"timeout after {timeout_s} s"
+    except Exception as e:
+        return {}, "", round(time.time() - t0, 1), f"{type(e).__name__}: {str(e)[:120]}"
+
+
 def stock_open(max_age_s=1200, now=None):
     """Stock asks (factory or Studio) still waiting for Koda: request ids from stock_requests/ younger than max_age_s
     with no result yet. Video checks wait behind them (Grok Bot 2026-12-16: stock first, QC waits). Never raises."""
@@ -308,7 +402,7 @@ def qc_ask(rid, clip, prompt, narration="", avoid="", people=(), timeout_s=180, 
                 pass
             if rf.is_file():
                 try:
-                    res = json.loads(rf.read_text(encoding="utf-8"))
+                    res = json.loads(rf.read_text(encoding="utf-8-sig"))
                 except ValueError:
                     continue   # half-written: the next pull has it whole
                 v, why = qc_verdict(res)
