@@ -246,6 +246,26 @@ def qc_verdict(res):
     return (v or None), (why if v else f"no verdict in the answer ({why[:120]})")
 
 
+def stock_open(max_age_s=1200, now=None):
+    """Stock asks (factory or Studio) still waiting for Koda: request ids from stock_requests/ younger than max_age_s
+    with no result yet. Video checks wait behind them (Grok Bot 2026-12-16: stock first, QC waits). Never raises."""
+    now = now or time.time()
+    out = []
+    try:
+        for f in (REPO / "stock_requests").glob("*.json"):
+            if f.name.startswith(("qc_", "info_")) or now - f.stat().st_mtime > max_age_s:
+                continue
+            try:
+                reqs = json.loads(f.read_text(encoding="utf-8")).get("requests") or []
+            except ValueError:
+                continue
+            out += [r["request_id"] for r in reqs if r.get("kind") != QC_KIND and r.get("request_id")
+                    and not (REPO / "stock_results" / f"{r['request_id']}.json").is_file()]
+    except OSError:
+        pass
+    return out
+
+
 def qc_ask(rid, clip, prompt, narration="", avoid="", people=(), timeout_s=180, every=15, stop=None, real=False):
     """Ask Koda to check ONE clip and wait for her verdict -> (verdict | None, reason, secs). None = no verdict
     (not sent, timeout, error); the caller keeps the clip. Never raises."""
