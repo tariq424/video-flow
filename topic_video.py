@@ -112,7 +112,25 @@ def _json_of(text):
     a, b = t.find("{"), t.rfind("}")
     if a == -1 or b == -1:
         raise ValueError("no JSON object in the reply")
-    return json.loads(t[a:b + 1])
+    try:
+        return json.loads(t[a:b + 1])
+    except json.JSONDecodeError:
+        fixed = _json_repair(t[a:b + 1])   # Grok Bot's review 2026-12-15: a missing comma cost a whole 2-minute retry
+        if fixed is None:
+            raise
+        return fixed
+
+
+def _json_repair(t):
+    """The small slips a long model answer makes - a missing comma between items, a trailing comma - fixed without
+    asking again. -> the parsed object, or None when it still does not parse."""
+    u = re.sub(r",\s*([}\]])", r"\1", t)                              # trailing commas
+    u = re.sub(r"([}\]\"])(\s*\n\s*)([{\"\[])", r"\1,\2\3", u)        # a missing comma at a line break
+    u = re.sub(r"}(\s*){", r"},\1{", u)                                 # ... or between two objects on one line
+    try:
+        return json.loads(u)
+    except json.JSONDecodeError:
+        return None
 
 
 PLAN_RULES = """You write narrated, photorealistic documentary-style videos. Each scene is shown with ONE visual: real stock
@@ -277,7 +295,7 @@ def _plan_once(ask_text, rules, n_scenes, words, label=""):
 def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, rules_all):
     """A long video: an outline of n_parts parts, then each part written with the same rules as a short video. Recurring
     references are shared: a later part reuses the earlier parts' names; the explainer cap counts over the whole video."""
-    log(f"plan: {minutes:g} minutes is long - outlining {n_parts} parts, then writing them one by one")
+    log(f"plan: {minutes:g} minutes is long - outlining {n_parts} parts, then writing them side by side")
     o = None
     for attempt in range(2):
         try:
@@ -297,17 +315,23 @@ def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, r
     pw = int(round(words / len(parts)))
     ns = max(3, round(pw / ((w_lo + w_hi) / 2)))
     out = {"title": title, "references": [], "scenes": []}
-    for k, part in enumerate(parts, 1):
+
+    def write(k, part):
+        """Part k, written on its own: Grok Bot's review 2026-12-15 - the parts were written one after another (~11 of
+        a 40-minute plan); now they are written side by side. A part knows its neighbours from the outline."""
         if k == 1:
             pos = "This part OPENS the video: it starts with the hook.\n"
         else:
-            prev = out["scenes"][-1]["narration"] if out["scenes"] else ""
-            pos = (f"This part continues straight on from part {k - 1}, whose last line was: \"{prev[:300]}\" - no new "
-                   "opening hook, no greeting, no recap. ")
+            prev = parts[k - 2]
+            pos = (f"This part continues straight on from part {k - 1} (\"{str(prev.get('title') or '')}\": "
+                   f"{str(prev.get('covers') or '')[:300]}) - no new opening hook, no greeting, no recap. ")
             pos += "This part ENDS the video with a satisfying close.\n" if k == len(parts) else "It does not end the video.\n"
-        if out["references"]:
-            pos += ("Recurring references already drawn (reuse these exact names, add new ones only if needed): "
-                    + ", ".join(r.get("name", "") for r in out["references"]) + ".\n")
+        if k < len(parts):   # 2026-12-15 live test: parts written apart each closed on "The lesson is clear: ..."
+            nxt = parts[k]
+            pos += (f"End this part on a line that leads into part {k + 1} (\"{str(nxt.get('title') or '')}\") - never a "
+                    "summary, moral or \"the lesson is clear\" line.\n")
+        pos += ("Recurring characters, places and objects: name each one exactly as the outline and the research notes "
+                "do (full proper name), so other parts written at the same time use the same name.\n")
         note = PART_NOTE.format(k=k, n=len(parts), title=title, outline=outline, part=str(part.get("title") or ""),
                                 covers=str(part.get("covers") or ""), position=pos)
         p = _plan_once(ask_text + "\n\n" + note, _rules(c, explainer, ns, pw), ns, pw, label=f" part {k}/{len(parts)}")
@@ -321,6 +345,20 @@ def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, r
                     p = p2
             except SystemExit:
                 pass   # the shorter part stands
+        return p
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, min(len(parts), int(c.get("plan_workers", 4))))) as ex:
+        futs = [ex.submit(write, k, part) for k, part in enumerate(parts, 1)]
+        written = []
+        for k, f in enumerate(futs, 1):
+            try:
+                written.append(f.result())
+            except (Exception, SystemExit) as e:   # Grok Bot's review: redo only the part that failed, once, alone
+                log(f"plan part {k}/{len(parts)}: failed ({str(e)[:120]}) - writing it again on its own")
+                written.append(write(k, parts[k - 1]))   # a second failure stops the plan, as before
+    log(f"plan: {len(parts)} parts written side by side in {time.time() - t0:.0f} s")
+    for p in written:
         have = {str(r.get("name", "")).lower() for r in out["references"]}
         out["references"] += [r for r in p.get("references") or [] if str(r.get("name", "")).lower() not in have]
         out["scenes"] += p["scenes"]
