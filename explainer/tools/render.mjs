@@ -66,7 +66,13 @@ ws.onmessage = (m) => {
   else if (msg.method === 'Runtime.consoleAPICalled') log('page:', msg.params.args.map((a) => a.value ?? a.description).join(' '));
   else if (msg.method === 'Runtime.exceptionThrown') log('PAGE ERROR:', msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
 };
-const send = (method, params = {}) => new Promise((ok, bad) => { const id = nextId++; waiting.set(id, { ok, bad }); ws.send(JSON.stringify({ id, method, params })); });
+// a reply that never comes fails the render in 120 s instead of hanging it (the caller's timeout was the only net)
+const send = (method, params = {}) => new Promise((ok, bad) => {
+  const id = nextId++;
+  const timer = setTimeout(() => { if (waiting.delete(id)) bad(new Error(`no reply to ${method} within 120 s`)); }, 120000);
+  waiting.set(id, { ok: (r) => { clearTimeout(timer); ok(r); }, bad: (e) => { clearTimeout(timer); bad(e); } });
+  ws.send(JSON.stringify({ id, method, params }));
+});
 const evaluate = async (expression) => {
   const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
@@ -114,7 +120,11 @@ if (args.video) {
   }
   ff.stdin.end(); await ffDone;
   log('rendering sound');
-  fs.writeFileSync(wavFile, Buffer.from(await evaluate('window.renderAudio(48000)'), 'base64'));
+  // 2026-12-15: the whole score as ONE reply hung past ~4 MB (a 16.5 s explainer); it comes in 1 MB pieces now
+  const audioLen = await evaluate('window.renderAudioStash(48000)');
+  let audio = '';
+  for (let i = 0; i < audioLen; i += 1 << 20) audio += await evaluate(`window.__AUDIO.slice(${i}, ${i + (1 << 20)})`);
+  fs.writeFileSync(wavFile, Buffer.from(audio, 'base64'));
   if (!args.silent) {
     await new Promise((ok, bad) => spawn('ffmpeg', ['-y', '-loglevel', 'error', '-i', silent, '-i', wavFile, '-filter:a', 'loudnorm=I=-15:TP=-1.5:LRA=11,alimiter=limit=0.8:level=false',
       '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-shortest', outFile], { stdio: 'inherit' })
