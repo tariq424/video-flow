@@ -9,7 +9,7 @@ import topic_video  # noqa: E402
 
 
 def test_legal_mode_tries_archives_before_stock():
-    src = inspect.getsource(topic_video.cmd_visuals)
+    src = inspect.getsource(topic_video._visuals)
     take = src.index("lm.take(")
     legal_photo = src.index("if p.get(\"legal\"):   # owner 2026-12-07 eve")
     stock = src.index("vl.stock_video(")

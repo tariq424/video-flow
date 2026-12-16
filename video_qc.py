@@ -329,6 +329,13 @@ def run_job(jf, ask=None, log=print, ended=job_ended_badly, pending=lambda: [], 
             lf = Path(job["t"]) / "ladder.json"
             job["ladder_mtime"] = lf.stat().st_mtime if lf.is_file() else None
     log(f"video QC (shadow) done: {summary(insp.records)}")
+    try:   # the QC time goes into the job's timing report (job_timing)
+        import job_timing
+        if job_timing.load(job["t"]):
+            job_timing.add_stage(job["t"], "qc_s", sum(float(r.get("secs") or 0) for r in insp.records),
+                                 checks=len(insp.records), summary=summary(insp.records))
+    except Exception:
+        pass
     (jf.parent / "DONE").write_text(summary(insp.records), encoding="utf-8")
     return insp.records
 

@@ -437,6 +437,7 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
     blender = find_blender()
     if not blender:
         raise RuntimeError("blender.exe not found - set FLOW_BLENDER")
+    t_start = __import__("time").time()
 
     out_dir = os.path.join(os.path.dirname(timeline_out), "blender_work")
     os.makedirs(out_dir, exist_ok=True)
@@ -700,6 +701,13 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
         raise RuntimeError(f"ffmpeg concat failed: {r.stderr[:300]}")
     print(f"blender: timeline written -> {timeline_out} "
           f"({os.path.getsize(timeline_out) // (1024 * 1024)} MB)")
+    if len(scenes) > 1:   # a whole build (not the beat editor's one scene): its time goes into the job's report
+        try:
+            import job_timing
+            job_timing.add_stage(os.path.dirname(os.path.abspath(timeline_out)), "blender_s",
+                                 __import__("time").time() - t_start, scenes=len(scenes))
+        except Exception as e:
+            print(f"blender: timing not added ({type(e).__name__}: {str(e)[:80]})")
     return timeline_out
 
 

@@ -43,6 +43,7 @@ import own_clips as oc            # noqa: E402
 import stage_scene as stg         # noqa: E402
 import reference_looks as rl      # noqa: E402
 import video_qc as vqc            # noqa: E402
+import job_timing as jt           # noqa: E402
 
 DEFAULT_TARGET = Path(os.environ.get("FLOW_TARGET_DIR") or r"F:\videos\google-flow-videos")
 DEFAULTS = {"veo_daily": 3, "words_per_minute": 150, "scene_words": [20, 40], "scenes_per_message": 20,
@@ -1632,7 +1633,60 @@ def _ahead(t, p, empty, used, daily, acct, busy):
     return out
 
 
+# Grok Bot's speed spec 2026-12-16, item 1: every rung call is timed and booked to its beat (job_timing.py)
+TIMING = {"rec": None, "ladder": None}
+
+
+def _beat_now():
+    """The beat whose ladder trail is current (visual_ladder.TRACE), or None (a batch / a prefetch thread)."""
+    tr = vl.TRACE
+    for n, v in list((TIMING["ladder"] or {}).items()):
+        if (v or {}).get("tried") is tr:
+            return n
+    return None
+
+
+def _phase(name):
+    r = TIMING["rec"]
+    return r.phase(name) if r else contextlib.nullcontext()
+
+
+TIMED = [("person_photo", "person photo", bool), ("real_photo", "real photo", bool), ("stock_video", "stock video", bool),
+         ("cloudflare_still", "cloudflare", lambda r: True), ("bing_make", "bing", bool), ("grok_make", "grok", bool),
+         ("imagebot_make", "imagebot", bool), ("imagebot_batch_make", "imagebot batch", lambda r: any((r or {}).values())),
+         ("stylized_still", "stylized", bool), ("check", "judge", lambda r: bool(r and r[0])),
+         ("prefetch", "prefetch", bool)]
+
+
 def cmd_visuals(target):
+    """The pictures stage, timed: job_timing's report (timing_report.md) is written when it ends, also on a crash."""
+    t = Path(target)
+    rec = jt.Recorder(t, _beat_now, job=jt.load(t).get("job"))
+    TIMING.update(rec=rec, ladder=None)
+    for name, label, hit in TIMED:
+        rec.wrap(vl, name, label, hit)
+    me = sys.modules[__name__]
+    for name, label in (("_stage", "stage"), ("run_flow", "flow"), ("reuse_last_project", "flow reuse")):
+        rec.wrap(me, name, label, bool)
+    try:
+        _visuals(target)
+    finally:
+        rec.unwrap()
+        try:
+            lad = TIMING["ladder"]
+            if lad is None:
+                lad = json.loads((t / "ladder.json").read_text(encoding="utf-8")) if (t / "ladder.json").is_file() else {}
+            d = rec.save(lad)
+            rungs, _, slow = jt.summarize(d)
+            log(f"timing: pictures {d['visuals_s'] / 60:.1f} min; " + ", ".join(
+                f"{k} {v['tries']}x/{v['total_s']:.0f}s" for k, v in sorted(rungs.items(), key=lambda x: -x[1]["total_s"])[:6])
+                + (f"; {len(slow)} beat(s) over {jt.SLOW_BEAT_S} s" if slow else "") + " (timing_report.md)")
+        except Exception as e:   # the report never stops a job
+            log(f"timing: report not written ({type(e).__name__}: {str(e)[:100]})")
+        TIMING.update(rec=None, ladder=None)
+
+
+def _visuals(target):
     t = Path(target)
     p = json.loads((t / "topic_plan.json").read_text(encoding="utf-8"))
     acct = cfg(t).get("cloudflare_account_id")
@@ -1648,6 +1702,7 @@ def cmd_visuals(target):
     _early_tts(t)   # owner 2026-12-14: the voice-over needs no GPU and no picture - it runs beside everything below
     pending = []  # scenes no real picture fitted: Koda, then the AI rungs
     ladder = {}   # per beat: what each rung tried and which one fired (the review page shows it above the scrubber)
+    TIMING["ladder"] = ladder
     # the judge holds pictures to the story's own era; no source is used twice (pictures kept from an earlier run count)
     vl.ERA = vl.story_era(" ".join([str(p.get("topic") or ""), str(p.get("title") or ""), str(p.get("brief") or "")]
                                    + [str(r["narration"]) for r in rows]))
@@ -1688,7 +1743,8 @@ def cmd_visuals(target):
         if todo:
             t0 = time.time()
             log(f"pictures: fetching candidates for {len(todo)} shot(s) first (searches + downloads, no GPU) ...")
-            found = vl._parallel(lambda r: vl.prefetch(r, tmp / "pre"), todo, workers=3, budget=1800)
+            with _phase("candidate fetch"):
+                found = vl._parallel(lambda r: vl.prefetch(r, tmp / "pre"), todo, workers=3, budget=1800)
             log(f"pictures: {sum(x or 0 for x in found)} candidate(s) ready in {time.time() - t0:.0f} s - now checking them")
             empty = [(s["n"], dict(shot_of(s)[0], mode=s["mode"]), shot_of(s)[1]) for s, f in zip(todo_rows, found) if f == 0]
     # owner 2026-12-14 ("do not pend if something holds you; decide the quickest path"): if the GPU is someone
@@ -2101,7 +2157,8 @@ def cmd_visuals(target):
     else:
         log("Flow: not needed for this video")
 
-    koda_take()
+    with _phase("koda late answers"):
+        koda_take()
     qc_job = time.strftime("%Y%m%d_%H%M%S")
     qc_done = video_qc_enforce(t, p, meta, ladder, qc_job, shot_of, ai_batch, ai_climbed)
     # anything still missing: a [VIDEO] scene without a clip becomes a still; every missing still gets Cloudflare
@@ -2247,7 +2304,14 @@ def main():
         explainer = a[i + 1]
         del a[i:i + 2]
     if a[:1] == ["plan"] and len(a) >= 3:
+        t0 = time.time()   # a new job: its timing report starts here (job_timing)
+        try:
+            jt.write(target, {"job": time.strftime("%Y%m%d_%H%M%S"), "started": t0, "visuals_s": 0, "phases": {},
+                              "calls": [], "fired": {}, "stages": {"plan_started": t0}})
+        except OSError:
+            pass
         cmd_plan(a[1], a[2], target, allow_video=not no_video, explainer=explainer, legal=legal, clips=clips)
+        jt.add_stage(target, "plan_s", time.time() - t0)
     elif a[:1] == ["visuals"]:
         cmd_visuals(target)
     else:
