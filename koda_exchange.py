@@ -31,6 +31,7 @@ RESULT = "stock-result/1"
 KODA_IMAGE_GEN_MAX = 12   # her own note; the factory does not cap it
 KINDS = ("video", "still", "made")   # a found clip, a found still, an image she made (made = AI-made)
 MADE_ORIGIN = re.compile(r"\b(made|generated|ai|created)\b", re.I)
+GEN = re.compile(r"generat|image (creation|maker)|imagen|made image|make an image", re.I)   # a failure of "made" only
 RATE = re.compile(r"rate.?limit|too many requests|\b429\b|quota", re.I)
 BATCH_SIZE = 6
 LICENCE = ("any licence that allows commercial use: free stock licence, public domain, CC0 or CC BY (credit given); "
@@ -45,9 +46,11 @@ def log(msg):
 
 
 # --- per-job switch (speed spec item 6) -------------------------------------------------------------------------------
-# A kind of Koda request ("picture" asks, "qc" checks) that fails - 0 of N answered usefully, errors, or a rate limit -
-# is off for the rest of the job: those beats go on to the next rung and nothing keeps pounding Koda. reset_job() at
-# the start of every job turns every kind back on.
+# A kind of Koda request that fails - errors or a rate limit - is off for the rest of the job: those beats go on to the
+# next rung and nothing keeps pounding Koda. reset_job() at the start of every job turns every kind back on.
+# Grok Bot's review of #49: the switch is split by kind - "video", "still", "made" - so a failure of made images only
+# turns off made and keeps found clips and stills. The whole "picture" ask goes off only when all three kinds are off,
+# the push fails, or nothing answers at all. ("qc" is the video checks' own kind.)
 OFF = {}
 
 
@@ -63,6 +66,29 @@ def switch_off(kind, why):
     if kind not in OFF:
         OFF[kind] = why
         log(f"KODA {kind.upper()} ASKS OFF FOR THIS JOB - {why}; those beats go on to the next rung")
+    if kind in KINDS and all(k in OFF for k in KINDS):
+        switch_off("picture", "video, still and made asks are all off")
+
+
+def kinds_on(person=False):
+    return [k for k in KINDS if k not in OFF and not (person and k == "made")]
+
+
+def _failed_kind(res, note):
+    """Which kind an error / rate limit is about: Koda's own `kind`, else "made" when it is about making images, else
+    None (the whole ask)."""
+    k = str(res.get("kind") or "").lower().strip()
+    return k if k in KINDS else ("made" if GEN.search(note) else None)
+
+
+def _ask(q, kinds):
+    first = {"video": f"Find a free stock video of {q} that allows commercial use.",
+             "still": f"Find a still of {q} by any search (Wikimedia Commons or other) under a licence that allows commercial use.",
+             "made": f"Make an image of {q}."}
+    lines = [first[kinds[0]]] + [("If there is none of those either, " if i > 1 else "If there is none, ")
+                                 + first[k][0].lower() + first[k][1:] for i, k in enumerate(kinds[1:], 1)]
+    return " ".join(lines) + (f" Send ONE: say its kind ({' / '.join(kinds)}), its source_url, and its licence"
+                              + (' (found) or origin "made".' if "made" in kinds else "."))
 
 
 def _git(*args, timeout=90):
@@ -101,25 +127,28 @@ def send(video_id, needs, target_dir):
         for x in asked:
             rid = f"factory_{video_id}_s{int(x['n']):02d}"
             q = _tidy(x["query"])[:90]
+            kinds = kinds_on(bool(x.get("person")))
+            if not kinds:
+                continue
             e = {"request_id": rid, "beat": f"s{int(x['n']):02d}", "kind": "explainer", "query": q,
                  "shot": _tidy(x.get("shot"))[:300], "orient": "landscape", "min_secs": 5, "min_height": 240,
                  "prefer_height": 1080, "low_res_ok": True, "licence": LICENCE,
-                 "kinds": list(KINDS),
-                 "ask": (f"Find a free stock video of {q} that allows commercial use. If there is none, a still found by "
-                         f"any search (Wikimedia Commons or other) under such a licence will do; if there is none of "
-                         f"those either, make an image of it. Send ONE: say its kind (video / still / made), its "
-                         f"source_url, and its licence (found) or origin \"made\"."),
+                 "kinds": kinds, "ask": _ask(q, kinds),
                  "people_allowed": True,
                  "fallback_used": "planned", "target_path": str(target_dir / f"koda_s{int(x['n']):02d}.mp4"),
                  "target_image_path": str(target_dir / f"koda_s{int(x['n']):02d}.jpg")}
             if x.get("person"):
                 p = x["person"]
-                e.update(person=p, must_show=p, unmodified=True, kinds=["video", "still"],
-                         ask=(f"Find a free video of {p} - {q} - that allows commercial use (public domain, CC0 or CC BY; "
-                              f"government / press-pool / archive footage is ideal), or else a found photo of {p} under "
-                              f"such a licence. It must show {p} themself, never a lookalike or an actor, and never a "
-                              f"made image. Say its kind (video / still), source_url and licence. It will be used with credit."))
+                what = {"video": (f"a free video of {p} - {q} - that allows commercial use (public domain, CC0 or CC BY; "
+                                  f"government / press-pool / archive footage is ideal)"),
+                        "still": f"a found photo of {p} under such a licence"}
+                e.update(person=p, must_show=p, unmodified=True,
+                         ask=(f"Find {' or else '.join(what[k] for k in kinds)}. It must show {p} themself, never a "
+                              f"lookalike or an actor, and never a made image. Say its kind ({' / '.join(kinds)}), "
+                              f"source_url and licence. It will be used with credit."))
             entries[int(x["n"])] = e
+        if not entries:
+            return None
         _git("pull", "--rebase", "--autostash")
         stamp, files = time.strftime("%H%M%S"), []
         reqs = list(entries.values())
@@ -217,7 +246,7 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
     got, done = ({} if got is None else got), set()
     if not batch:
         return got
-    errors = 0
+    errors = []   # the kind each error was about (None = the whole ask)
     reqs = {int(k): v for k, v in (batch.get("requests") or {}).items()}
     t0 = time.time()
     while True:
@@ -236,15 +265,18 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
                 res = json.loads(rf.read_text(encoding="utf-8-sig"))   # her files can carry a BOM
             except ValueError:
                 log(f"[{n:02d}] Koda: unreadable result")
-                errors += 1
+                errors.append(None)
                 continue
             if res.get("status") != "delivered":
                 note = str(res.get("notes") or res.get("error") or "")
                 log(f"[{n:02d}] Koda: {res.get('status')} ({note[:80]})")
+                fk = _failed_kind(res, note)
                 if res.get("status") == "rate_limited" or RATE.search(note):
-                    switch_off("picture", f"rate limit ({note[:80]})")
+                    switch_off(fk or "picture", f"rate limit ({note[:80]})")
                 elif res.get("status") == "error":
-                    errors += 1
+                    errors.append(fk)
+                    if fk and errors.count(fk) >= 2:   # the same kind failed twice: that kind is off
+                        switch_off(fk, f"{fk} failed twice ({note[:80]})")
                 continue
             kind = result_kind(e, res)
             ok, why = verify(e, res)
@@ -269,8 +301,11 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
             stop.wait(min(every, left))
         else:
             time.sleep(min(every, left))
-    if not got and done and len(done) == len(reqs) and errors == len(done):
-        switch_off("picture", f"all {len(done)} answer(s) were errors")
+    if not got and done and len(done) == len(reqs) and len(errors) == len(done):
+        if errors[0] and all(k == errors[0] for k in errors):
+            switch_off(errors[0], f"all {len(done)} answer(s) were {errors[0]} errors")
+        else:
+            switch_off("picture", f"all {len(done)} answer(s) were errors")
     return got
 
 

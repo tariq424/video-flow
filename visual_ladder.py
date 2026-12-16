@@ -25,6 +25,7 @@ Wide net, fast checks (owner, 2026-12-13: "cast a wide net, just like video stud
 """
 import base64
 import contextlib
+import functools
 import hashlib
 import concurrent.futures as cf
 import io
@@ -33,6 +34,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -84,6 +86,84 @@ def log(msg):
     if msg.startswith("    "):
         buf = getattr(_TL, "buf", None)
         (buf if buf is not None else TRACE).append(msg.strip())
+
+
+# --- anti-spin (Grok Bot's speed spec, item 5) -------------------------------------------------------------------------
+# - a rung that fails the same way twice in a job is off for the rest of that job;
+# - a search rung trips a breaker after SEARCH_BREAKER misses (no result) in a row; a hit resets it;
+# - no call is repeated with the same input: a search's answer is kept for the job and handed back;
+# - every trip is logged loudly. reset_spin() at the start of every job turns everything back on.
+# A refusal of one prompt (content policy) and a judge's reject are about that shot, not the rung: never counted.
+SEARCH_BREAKER = 6
+_SPIN_LOCK = threading.Lock()
+SPIN = {"fails": {}, "off": {}, "miss": {}, "seen": {}, "trips": []}
+
+
+def reset_spin():
+    with _SPIN_LOCK:
+        for v in SPIN.values():
+            v.clear()
+
+
+def spin_off(rung):
+    """-> why the rung is off for this job, or None."""
+    return SPIN["off"].get(rung)
+
+
+def _trip(rung, why):
+    if rung not in SPIN["off"]:
+        SPIN["off"][rung] = why
+        SPIN["trips"].append({"rung": rung, "why": why})
+        print(f"RUNG OFF FOR THIS JOB: {rung} - {why}", flush=True)
+
+
+def _sig(why):
+    """The 'way' a call failed: the message without its numbers, ids and links."""
+    w = re.sub(r"https?://\S+", "<url>", str(why or "").lower())
+    return re.sub(r"\d+", "#", w).strip()[:100]
+
+
+def spin_fail(rung, why):
+    """A rung failed (an error, not a refusal or a reject). The same way twice -> off for the job. -> off?"""
+    k = _sig(why)
+    with _SPIN_LOCK:
+        n = SPIN["fails"].setdefault(rung, {}).get(k, 0) + 1
+        SPIN["fails"][rung][k] = n
+        if n >= 2:
+            _trip(rung, f"failed the same way twice ({str(why)[:100]})")
+    return rung in SPIN["off"]
+
+
+def _search_result(rung, hit):
+    with _SPIN_LOCK:
+        if hit:
+            SPIN["miss"][rung] = 0
+            return
+        SPIN["miss"][rung] = SPIN["miss"].get(rung, 0) + 1
+        if SPIN["miss"][rung] >= SEARCH_BREAKER:
+            _trip(rung, f"breaker: {SEARCH_BREAKER} searches in a row found nothing")
+
+
+def _searched(rung):
+    """A search rung: off -> []; the same input again -> the answer it got before (never asked twice); an empty
+    answer counts toward the breaker, any answer resets it."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def w(*a, **k):
+            key = (rung, json.dumps([a, k], sort_keys=True, default=str).lower())
+            with _SPIN_LOCK:
+                if rung in SPIN["off"]:
+                    return []
+                if key in SPIN["seen"]:
+                    return list(SPIN["seen"][key])
+            out = fn(*a, **k) or []
+            with _SPIN_LOCK:
+                SPIN["seen"][key] = list(out)
+            _search_result(rung, bool(out))
+            return out
+        w.spin_rung = rung
+        return w
+    return deco
 
 
 def _key(name):
@@ -443,6 +523,7 @@ def _frame(mp4, at, out):
 
 
 # ------------------------------------------------------------------ rung 1: stock footage
+@_searched("pexels")
 def _pexels(q, n=8):
     k = _key("pexels_api_key")
     if not k:
@@ -464,9 +545,11 @@ def _pexels(q, n=8):
         return out
     except Exception as e:
         log(f"    pexels: {str(e)[:80]}")
+        spin_fail("pexels", f"{type(e).__name__}: {e}")
         return []
 
 
+@_searched("pixabay")
 def _pixabay(q, n=8):
     k = _key("pixabay_api_key")
     if not k:
@@ -484,6 +567,7 @@ def _pixabay(q, n=8):
         return out
     except Exception as e:
         log(f"    pixabay: {str(e)[:80]}")
+        spin_fail("pixabay", f"{type(e).__name__}: {e}")
         return []
 
 
@@ -511,6 +595,7 @@ def short_q(q, k=3):
     return " ".join([w for w in re.findall(r"[A-Za-z0-9'-]+", q or "") if w.lower() not in _STOP][:k])
 
 
+@_searched("archive")
 def _archive_films(q, n=5, budget=40):
     """Internet Archive public-domain films (Prelinger Archives first) - old newsreels and documentaries, the library
     most likely to have real footage of a story's own era. Written for this project after Video Studio's archive.py."""
@@ -763,11 +848,13 @@ def stock_video(scene, out_mp4, ask, tmp):
 
 
 # ------------------------------------------------------------------ rung 2: real photos
+@_searched("openverse")
 def _openverse(q, n=12):
     try:
         r = requests.get("https://api.openverse.org/v1/images/", headers=UA, timeout=30,
                          params={"q": q, "license": "cc0,pdm,by,by-sa", "page_size": n, "mature": "false"})
         if r.status_code != 200:
+            spin_fail("openverse", f"HTTP {r.status_code}")
             return []
         out = []
         for x in r.json().get("results", []):
@@ -776,10 +863,12 @@ def _openverse(q, n=12):
                             "credit": f"Photo: {x.get('title') or 'untitled'} by {x.get('creator') or 'unknown'}, "
                                       f"{LIC_NAME[x['license']]} {x.get('license_version') or ''} ({x.get('foreign_landing_url') or x['url']})"})
         return sorted(out, key=lambda c: OK_LIC[c["lic"]])
-    except Exception:
+    except Exception as e:
+        spin_fail("openverse", f"{type(e).__name__}: {e}")
         return []
 
 
+@_searched("commons")
 def _commons(q, n=12):
     try:
         r = requests.get("https://commons.wikimedia.org/w/api.php", headers=UA, timeout=30, params={
@@ -797,7 +886,8 @@ def _commons(q, n=12):
                             "credit": f"Photo: {pg.get('title', '').replace('File:', '')} by {artist}, {md.get('LicenseShortName', {}).get('value')} "
                                       f"({ii.get('descriptionurl')})"})
         return out
-    except Exception:
+    except Exception as e:
+        spin_fail("commons", f"{type(e).__name__}: {e}")
         return []
 
 
@@ -858,6 +948,7 @@ def _commons_files(titles):
         return []
 
 
+@_searched("person search")
 def _person_candidates(name):
     """Free photos OF a named person: their Wikipedia article's free lead image first, then Commons files named after
     them (a search hit on the words alone is often someone else). -> [candidate]"""
@@ -1145,6 +1236,8 @@ def cloudflare_still(prompt, out_jpg, account_id, medium="photo"):
     global CF_EXHAUSTED
     if CF_EXHAUSTED:
         raise RuntimeError("Cloudflare's free daily allowance is used up (skipped)")
+    if spin_off("cloudflare"):
+        raise RuntimeError(f"Cloudflare is off for this job ({spin_off('cloudflare')})")
     import keyring
     tok = keyring.get_password("ExplainerStudio", "cloudflare_api_token")
     if not (account_id and tok):
@@ -1159,11 +1252,12 @@ def cloudflare_still(prompt, out_jpg, account_id, medium="photo"):
         CF_EXHAUSTED = True
         raise RuntimeError("Cloudflare's free daily allowance is used up - skipping it for the rest of this run")
     if r.status_code != 200:
+        spin_fail("cloudflare", f"HTTP {r.status_code}")
         raise RuntimeError(f"Cloudflare HTTP {r.status_code}: {r.text[:120]}")
     _to_jpg(base64.b64decode(r.json()["result"]["image"]), out_jpg)
 
 
-def cloud_still(scene, out_jpg, account_id, tries=2):
+def cloud_still(scene, out_jpg, account_id, tries=1):
     with vision_session("cloudflare stills"):
         return _cloud_still(scene, out_jpg, account_id, tries)
 
@@ -1193,7 +1287,7 @@ BING_OFF = None   # why Bing is off for this run (set on the first Blocker)
 def bing_make(scene, out_jpg):
     """No GPU: Bing makes the picture; it is checked later with the others. -> True when a picture was made."""
     global BING_OFF
-    if BING_OFF:
+    if BING_OFF or spin_off("bing"):
         return False
     import bing_creator
     try:
@@ -1205,6 +1299,7 @@ def bing_make(scene, out_jpg):
         return False
     except Exception as e:
         log(f"    bing creator: {type(e).__name__}: {str(e)[:100]}")
+        spin_fail("bing", f"{type(e).__name__}: {e}")
         return False
     _to_jpg(data, out_jpg)
     return True
@@ -1217,7 +1312,7 @@ def grok_make(scene, out_jpg):
     """No GPU: Grok makes the picture in the factory's signed-in profile (grok_profile.py, owner 2026-12-14); it is
     checked later with the others. -> True when a picture was made."""
     global GROK_OFF
-    if GROK_OFF:
+    if GROK_OFF or spin_off("grok"):
         return False
     import grok_profile
     try:
@@ -1229,6 +1324,7 @@ def grok_make(scene, out_jpg):
         return False
     except Exception as e:
         log(f"    grok: {type(e).__name__}: {str(e)[:100]}")
+        spin_fail("grok", f"{type(e).__name__}: {e}")
         return False
     _to_jpg(data, out_jpg)
     return True
@@ -1286,7 +1382,7 @@ def imagebot_make(scene, out_jpg, aspect="16:9"):
     fill - never stretched); it is checked later with the others. -> True when a picture was made."""
     global IMAGEBOT_OFF
     IMAGEBOT_BUSY[0] = False
-    if IMAGEBOT_OFF:
+    if IMAGEBOT_OFF or spin_off("imagebot"):
         return False
     visual = " ".join(str(scene.get("visual") or "").split())
     if len(visual.split()) < IMAGEBOT_MIN_WORDS:
@@ -1308,6 +1404,8 @@ def imagebot_make(scene, out_jpg, aspect="16:9"):
             if _IMAGEBOT_MISSES[0] >= 2:
                 IMAGEBOT_OFF = "two timeouts in a row (ImageBot is not answering with pictures)"
                 log(f"    imagebot: off for this run - {IMAGEBOT_OFF}")
+        elif not IMAGEBOT_BUSY[0] and "content policy" not in why.lower():   # waiting for the shared lock is no failure
+            spin_fail("imagebot", why)
         return False
     _IMAGEBOT_MISSES[0] = 0
     try:
@@ -1375,7 +1473,7 @@ def imagebot_batch_make(items, aspect="16:9"):
         else:
             send.append((n, sc, jpg))
     IMAGEBOT_BUSY[0] = False
-    if IMAGEBOT_OFF or not send:
+    if IMAGEBOT_OFF or spin_off("imagebot") or not send:
         return out
     res = imagebot_batch([(n, sc) for n, sc, _ in send])
     IMAGEBOT_BUSY[0] = str(res.get("reason") or "").startswith("busy")
@@ -1391,6 +1489,8 @@ def imagebot_batch_make(items, aspect="16:9"):
             if _IMAGEBOT_MISSES[0] >= 2:
                 IMAGEBOT_OFF = "two timeouts in a row (ImageBot is not answering with pictures)"
                 log(f"    imagebot: off for this run - {IMAGEBOT_OFF}")
+        elif not IMAGEBOT_BUSY[0] and "content policy" not in why.lower():
+            spin_fail("imagebot", why)
         return out
     _IMAGEBOT_MISSES[0] = 0
     got = {int(k): v for k, v in (res.get("scenes") or {}).items()}
@@ -1472,7 +1572,7 @@ def stylized_still(scene, out_jpg, account_id):
 
 def bing_still(scene, out_jpg):
     global BING_OFF
-    if BING_OFF:
+    if BING_OFF or spin_off("bing"):
         return False
     import bing_creator
     try:
@@ -1484,6 +1584,7 @@ def bing_still(scene, out_jpg):
         return False
     except Exception as e:
         log(f"    bing creator: {type(e).__name__}: {str(e)[:100]}")
+        spin_fail("bing", f"{type(e).__name__}: {e}")
         return False
     _to_jpg(data, out_jpg)
     ok, why = check(out_jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""), ai_made=True)

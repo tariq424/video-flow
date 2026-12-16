@@ -90,14 +90,14 @@ class Recorder:
         return _P()
 
     # --- report --------------------------------------------------------------------------------------------------
-    def data(self, ladder=None, extra=None, judge=None):
+    def data(self, ladder=None, extra=None, judge=None, trips=None):
         return {"job": self.job, "started": self.t0, "visuals_s": round(time.time() - self.t0, 1),
                 "phases": dict(self.phases), "calls": list(self.calls),
                 "fired": {str(k): (v or {}).get("fired") for k, v in (ladder or {}).items()},
-                "stages": dict(extra or {}), "judge": dict(judge or {})}
+                "stages": dict(extra or {}), "judge": dict(judge or {}), "trips": list(trips or [])}
 
-    def save(self, ladder=None, extra=None, judge=None):
-        d = self.data(ladder, extra, judge)
+    def save(self, ladder=None, extra=None, judge=None, trips=None):
+        d = self.data(ladder, extra, judge, trips)
         old = load(self.t)
         if old.get("job") == self.job:   # keep stages another process added (plan time)
             d["stages"] = dict(old.get("stages") or {}, **d["stages"])
@@ -200,6 +200,9 @@ def report(d):
                                                                                     key=lambda x: -x[1])) or "none"),
               "- vetoes: " + (", ".join(f"{k} {v}" for k, v in sorted((j.get("vetoes") or {}).items(),
                                                                      key=lambda x: -x[1])) or "none")]
+    trips = d.get("trips") or []
+    if trips:   # speed spec item 5: every rung (or Koda kind) switched off for the job, and why
+        L += ["", "## Switched off for this job", ""] + [f"- {x.get('rung')}: {x.get('why')}" for x in trips]
     L += ["", f"## Beats over {SLOW_BEAT_S} s", ""]
     L += ([f"- beat {n}: {v['secs']} s - " + ", ".join(f"{r} {s}s" for r, s in sorted(v['rungs'].items(), key=lambda x: -x[1]))
            for n, v in sorted(slow.items())] or ["- none"])
