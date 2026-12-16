@@ -78,33 +78,117 @@ def mode_of(c):
     return m if m in MODES else "off"
 
 
-def targets(rows, meta, t, info, flagged=()):
-    """The clips to check -> [{n, clip, prompt, narration, avoid, people, source, flagged}], flagged beats first.
-    rows: the storyboard rows; info(n) -> (avoid, people) from the plan."""
+LAST_NET = {"card", "cloudflare-unchecked"}   # stand-ins no judge passed
+
+
+def select(item):
+    """Grok Bot's speed spec, item 2: which final beats Koda checks -> (check, why).
+    Checked: AI-made pictures and clips; last-net stand-ins (lit card, unchecked FLUX); a judge pass that was only
+    "related" (2 of 3); real media that shows a named person. Skipped: real media that fully fits and shows no one."""
+    src = str(item.get("source") or "").lower()
+    if src in LAST_NET:
+        return True, "a last-net stand-in"
+    if not item.get("real"):
+        return True, "AI-made"
+    if item.get("people"):
+        return True, "real media showing a named person"
+    if item.get("partial"):
+        return True, "the judge passed it as related only (2 of 3)"
+    return False, "real media, full fit, no person"
+
+
+def targets(rows, meta, t, info, flagged=(), trail=lambda n: [], clips_only=False):
+    """The beats' final pictures and clips, each with select()'s answer -> [{n, clip, prompt, narration, avoid,
+    people, source, real, partial, flagged, check, why}], flagged first. info(n) -> (avoid, people);
+    trail(n) -> the beat's ladder lines (a "(related)" pass marks it partial)."""
     out = []
     for s in rows:
         clip = Path(t) / s["asset"]
-        if not s["asset"].endswith(".mp4") or not clip.is_file():
+        if not clip.is_file() or (clips_only and not s["asset"].endswith(".mp4")):
             continue
         avoid, people = info(s["n"])
-        out.append({"n": s["n"], "clip": str(clip), "prompt": s.get("prompt", ""), "narration": s.get("narration", ""),
-                    "avoid": avoid or "", "people": list(people or []),
-                    "source": (meta.get(s["asset"]) or {}).get("source", "?"), "flagged": s["n"] in set(flagged),
-                    "real": is_real((meta.get(s["asset"]) or {}).get("source"))})
+        src = (meta.get(s["asset"]) or {}).get("source", "?")
+        oks = [x for x in trail(s["n"]) if ": ok (" in str(x)]
+        x = {"n": s["n"], "clip": str(clip), "prompt": s.get("prompt", ""), "narration": s.get("narration", ""),
+             "avoid": avoid or "", "people": list(people or []), "source": src, "flagged": s["n"] in set(flagged),
+             "real": is_real(src), "partial": bool(oks) and "(related)" in str(oks[-1])}
+        x["check"], x["why"] = select(x)
+        out.append(x)
     out.sort(key=lambda x: (not x["flagged"], x["n"]))
     return out
 
 
-class Inspector:
-    """One check at a time. ask(rid, clip, prompt, narration, avoid, people, timeout_s) -> (verdict|None, why, secs)."""
+def skipped_record(job_id, x, mode):
+    return {"job": job_id, "n": x["n"], "source": x.get("source"), "flagged": x.get("flagged", False), "mode": mode,
+            "clip": x["clip"], "clip_kind": "real" if x.get("real") else "ai", "verdict": None, "skipped": True,
+            "reason": f"skipped - {x.get('why', '')}", "secs": 0.0, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
 
-    def __init__(self, job_id, mode="shadow", timeout_s=180, ask=None, log=print, stop=None):
-        if ask is None:
+
+class Inspector:
+    """One message at a time. By default up to 4 clips per message (ask_batch, koda_exchange.qc_batch_ask:
+    (rid, items, timeout_s=, stop=) -> ({beat_id: (verdict, reason)}, raw, secs, why)). With `ask` (one clip per
+    message: (rid, clip, prompt, narration, avoid, people, timeout_s=) -> (verdict|None, why, secs)) it checks singly."""
+
+    def __init__(self, job_id, mode="shadow", timeout_s=180, ask=None, log=print, stop=None, ask_batch=None):
+        if ask is None and ask_batch is None:
             import koda_exchange as kx
-            ask = kx.qc_ask
+            ask_batch = kx.qc_batch_ask
         self.job_id, self.mode, self.timeout_s, self.ask, self.log = job_id, mode, int(timeout_s), ask, log
+        self.ask_batch = ask_batch
         self.stop = stop   # anything with is_set(): the background run's stop file
-        self.fails, self.off, self.records = 0, None, []
+        self.fails, self.off, self.records, self.batches = 0, None, [], []
+
+    def check_batch(self, items):
+        """Up to 4 items in one message -> their records (also kept in self.records). A batch with no parsed verdict
+        counts as one failure towards the off switch; a clip without a parsed line is "(no reason given)"."""
+        if self.ask_batch is None:
+            return [self.check(x) for x in items]
+        import koda_exchange as kx
+        items = items[:kx.QC_BATCH_MAX]
+        k = len(self.batches) + 1
+        base = {"job": self.job_id, "mode": self.mode, "batch": k, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        recs = [dict(base, n=x["n"], source=x.get("source"), flagged=x.get("flagged", False), clip=x["clip"],
+                     clip_kind="real" if x.get("real") else "ai", why_checked=x.get("why", ""), verdict=None,
+                     reason="", secs=0.0) for x in items]
+        if self.off:
+            for r in recs:
+                r["reason"] = f"inspector off for this job: {self.off}"
+        else:
+            try:
+                kw = {"timeout_s": self.timeout_s}
+                if self.stop is not None:
+                    kw["stop"] = self.stop
+                got, raw, secs, why = self.ask_batch(f"qc_{self.job_id}_b{k:02d}", items, **kw)
+            except Exception as e:
+                got, raw, secs, why = {}, "", 0.0, f"{type(e).__name__}: {str(e)[:120]}"
+            self.batches.append({"batch": k, "clips": len(items), "secs": secs, "parsed": len(got), "why": why})
+            for x, r in zip(items, recs):
+                r.update(secs=secs, batch_secs=secs, raw=str(raw)[:2000])
+                hit = got.get(kx.beat_id(x["n"]))
+                if hit:
+                    v, reason = hit
+                    clean, missing = clean_reason(reason)
+                    r.update(verdict=v, reason=clean[:300], reason_missing=missing)
+                    if v == "REJECT" and x.get("real") and recognisability_only(clean):
+                        self.log(f"[{x['n']:02d}] video QC: REJECT flipped to PASS (real footage, recognisability only): {clean[:160]}")
+                        r.update(verdict="PASS", overridden="REJECT", reason_original=clean[:300],
+                                 reason=f"GREEN - a known person in licensed real footage is cleared (Tariq, 2026-12-16): {clean}"[:300])
+                elif got:
+                    r.update(verdict=None, reason="(no reason given)", reason_missing=True)
+                else:
+                    r["reason"] = str(why)[:300]
+            if got:
+                self.fails = 0
+            else:
+                self.fails += 1
+                if self.fails >= FAILS_OFF:
+                    self.off = f"{FAILS_OFF} batches in a row gave no verdict (last: {str(why)[:100]})"
+                    self.log(f"video QC: off for the rest of this job - {self.off}")
+        for r in recs:
+            self.records.append(r)
+            self.log(f"[{r['n']:02d}] video QC ({self.mode}, batch {k}): {r['verdict'] or 'no verdict'} - "
+                     f"{r['reason'][:140]} ({r['secs']} s)")
+        return recs
 
     def check(self, item):
         """-> the verdict record (also kept in self.records)."""
@@ -181,17 +265,27 @@ def save(t, records, ladder_mtime=None):
         pass
 
 
-def summary(records):
-    """Counts; a verdict without a real reason is counted apart (not trusted for the switch to enforce yet)."""
+def summary(records, batches=()):
+    """Counts; a verdict without a real reason is counted apart (not trusted for the switch to enforce yet);
+    skipped beats and the time per batch are reported too."""
     k = {"PASS": 0, "REJECT": 0, None: 0}
-    bare = 0
+    bare = skipped = noreason = 0
     for r in records:
+        if r.get("skipped"):
+            skipped += 1
+            continue
         if r.get("verdict") and r.get("reason_missing"):
             bare += 1
             continue
+        if not r.get("verdict") and r.get("reason") == "(no reason given)":
+            noreason += 1
         k[r["verdict"]] = k.get(r["verdict"], 0) + 1
-    return (f"{len(records)} clip(s): {k['PASS']} PASS, {k['REJECT']} REJECT, {k[None]} no verdict"
-            + (f", {bare} verdict(s) without a reason (not counted)" if bare else ""))
+    secs = [b["secs"] for b in batches if b.get("secs")]
+    return (f"{len(records) - skipped} checked, {skipped} skipped: {k['PASS']} PASS, {k['REJECT']} REJECT, "
+            f"{k[None]} no verdict ({noreason} '(no reason given)')"
+            + (f", {bare} verdict(s) without a reason (not counted)" if bare else "")
+            + (f"; {len(secs)} batch(es), {sum(secs) / len(secs):.0f} s each on average, longest {max(secs):.0f} s"
+               if secs else ""))
 
 
 class StopFile:
@@ -253,6 +347,9 @@ def start_shadow(t, job_id, items, timeout_s=180, log=print):
     d.mkdir(parents=True, exist_ok=True)
     keep = []
     for x in items:
+        if x.get("check") is False:   # skipped beats are only logged: nothing to copy
+            keep.append(x)
+            continue
         dst = d / f"scene_{int(x['n']):02d}{Path(x['clip']).suffix}"
         try:
             shutil.copyfile(x["clip"], dst)
@@ -307,7 +404,15 @@ def run_job(jf, ask=None, log=print, ended=job_ended_badly, pending=lambda: [], 
                 else "past its deadline" if time.time() > job.get("deadline", float("inf"))
                 else "its factory job was cancelled or failed" if ended(job.get("factory_job")) else "")
 
-    for x in job["items"]:
+    skip = [x for x in job["items"] if x.get("check") is False]
+    if skip:   # checked against skipped, in the log
+        save(job["t"], [skipped_record(job["job"], x, "shadow") for x in skip])
+    todo = [x for x in job["items"] if x.get("check") is not False]
+    import koda_exchange as kx
+    size = kx.QC_BATCH_MAX if insp.ask_batch else 1   # single-clip asks: one clip per message
+    chunks = [todo[i:i + size] for i in range(0, len(todo), size)]
+    for chunk in chunks:
+        x = chunk[0]
         # Grok Bot 2026-12-16: time spent behind stock asks does not count - the deadline moves on by it; only a
         # hard cap (3x the planned time) ends a wait that never clears
         t_w = time.time()
@@ -318,25 +423,27 @@ def run_job(jf, ask=None, log=print, ended=job_ended_badly, pending=lambda: [], 
         why = why_stop() or ("" if turn else why_stop() or "it waited behind stock asks past its longest allowed time")
         if why:   # the scenes left are recorded as not checked, so a gap in video_qc.json says why
             log(f"video QC (shadow): stopped before scene {x['n']:02d} - {why}")
-            rest = job["items"][job["items"].index(x):]
+            rest = [y for c in chunks[chunks.index(chunk):] for y in c]
             save(job["t"], [{"job": job["job"], "n": y["n"], "source": y.get("source"), "flagged": y.get("flagged", False),
                              "mode": "shadow", "clip": y["clip"], "verdict": None, "reason": f"not checked - {why}",
                              "secs": 0.0, "at": time.strftime("%Y-%m-%dT%H:%M:%S")} for y in rest])
             break
-        rec = insp.check(x)
-        save(job["t"], [rec], job.get("ladder_mtime"))
+        recs = insp.check_batch(chunk)
+        save(job["t"], recs, job.get("ladder_mtime"))
         if job.get("ladder_mtime") is not None:   # our own write moved it: follow it, not a later job's
             lf = Path(job["t"]) / "ladder.json"
             job["ladder_mtime"] = lf.stat().st_mtime if lf.is_file() else None
-    log(f"video QC (shadow) done: {summary(insp.records)}")
+    every = insp.records + [skipped_record(job["job"], x, "shadow") for x in skip]
+    log(f"video QC (shadow) done: {summary(every, insp.batches)}")
     try:   # the QC time goes into the job's timing report (job_timing)
         import job_timing
         if job_timing.load(job["t"]):
-            job_timing.add_stage(job["t"], "qc_s", sum(float(r.get("secs") or 0) for r in insp.records),
-                                 checks=len(insp.records), summary=summary(insp.records))
+            job_timing.add_stage(job["t"], "qc_s", sum(float(b.get("secs") or 0) for b in insp.batches),
+                                 checks=len(insp.records), skipped=len(skip), batches=len(insp.batches),
+                                 summary=summary(every, insp.batches))
     except Exception:
         pass
-    (jf.parent / "DONE").write_text(summary(insp.records), encoding="utf-8")
+    (jf.parent / "DONE").write_text(summary(every, insp.batches), encoding="utf-8")
     return insp.records
 
 
