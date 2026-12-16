@@ -28,13 +28,13 @@ def _fake(monkeypatch, verdict):
     return seen
 
 
-def test_a_fitting_stage_clip_needs_no_review(monkeypatch, tmp_path):
+def test_a_fitting_stage_clip_is_still_listed_as_a_substitution(monkeypatch, tmp_path):
     seen = _fake(monkeypatch, (True, "ok (related) - a glass patent document"))
     fit = tv.stage_fit(tmp_path, {"n": 29, "narration": "Google filed a patent", "prompt": "a patent document"}, tmp_path / "c.mp4")
     assert fit == {"ok": True, "why": "ok (related) - a glass patent document"}
     assert seen == {"narration": "Google filed a patent", "shot": "a patent document", "clip": True}
     assert seen_kw.get("labels_ok") is True                     # STAGE labels its objects on purpose
-    assert tv.review_reason({"source": "stage", "fit": fit}) is None
+    assert "medium changed" in tv.review_reason({"source": "stage", "fit": fit})   # a substitution: never silently ok
 
 
 def test_a_stage_clip_the_judge_rejects_is_kept_but_listed_with_why(monkeypatch, tmp_path):
@@ -61,8 +61,8 @@ def test_a_pass_that_names_nothing_of_the_beat_is_weak(monkeypatch, tmp_path):
     fit = tv.stage_fit(tmp_path, {"n": 7, "narration": "Google filed a patent on attention", "prompt": "a patent document"},
                        tmp_path / "c.mp4")
     assert fit["ok"] and fit["weak"]
-    assert "passed weakly" in tv.review_reason({"source": "stage", "fit": fit})
+    assert "weak pass" in tv.review_reason({"source": "stage", "fit": fit})
     _fake(monkeypatch, (True, "ok (related) - google patents attention: a patent document"))
     fit = tv.stage_fit(tmp_path, {"n": 7, "narration": "Google filed a patent on attention", "prompt": "a patent document"},
                        tmp_path / "c.mp4")
-    assert "weak" not in fit and tv.review_reason({"source": "stage", "fit": fit}) is None
+    assert "weak" not in fit and "judge found it related" in tv.review_reason({"source": "stage", "fit": fit})

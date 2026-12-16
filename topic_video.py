@@ -1251,17 +1251,20 @@ UNCHECKED = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3
 
 
 def review_reason(rec):
-    """A scene's meta record -> why its picture needs the owner's review, or None (review VF-R03). A STAGE clip the
-    judge passed (stage_fit) needs none; one it did not pass says why."""
+    """A scene's meta record -> why its picture needs the owner's review, or None (review VF-R03).
+    A STAGE clip is ALWAYS listed: it stands in for a shot written for another medium (a photoreal scene), and the
+    owner's beat-QC spec (2026-12-15) says a substitution needs approval - "do not mark photoreal fidelity satisfied by
+    a diagram". stage_fit's verdict only says how well it fits, so the review can start with the worst ones."""
     src = rec.get("source")
     if src not in UNCHECKED:
         return None
     fit = rec.get("fit") if src == "stage" else None
     if fit:
-        if fit.get("ok"):
-            return f"a 3D scene the judge passed weakly (names nothing of the line): {fit.get('why', '')}"[:220] \
-                if fit.get("weak") else None
-        return f"a 3D scene the judge did not pass: {fit.get('why', '')}"[:220]
+        if not fit.get("ok"):
+            return f"a 3D scene in place of the shot; the judge did not pass it: {fit.get('why', '')}"[:220]
+        if fit.get("weak"):
+            return f"a 3D scene in place of the shot; a weak pass (names nothing of the line): {fit.get('why', '')}"[:220]
+        return f"a 3D scene in place of the shot (medium changed); the judge found it related: {fit.get('why', '')}"[:220]
     return UNCHECKED[src]
 
 
