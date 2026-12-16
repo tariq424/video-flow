@@ -42,6 +42,7 @@ FACTORY = "http://127.0.0.1:42078"
 CHROME = ("show more", "copy message", "share prompt", "edit message", "chatgpt can make mistakes", "latest response",
           "add files and more", "ask chatgpt", "visualizing video frames")
 PLACEHOLDER = re.compile(r"<\s*one-line reason\s*>\.?", re.I)
+BARE = re.compile(r"\b(verdict|pass(ed)?|reject(ed)?|green)\b", re.I)
 
 
 def clean_reason(raw):
@@ -51,6 +52,8 @@ def clean_reason(raw):
     low = s.lower()
     cut = min([low.find(p) for p in CHROME if low.find(p) >= 0] or [len(s)])
     s = PLACEHOLDER.sub("", s[:cut]).strip(" .-:;,")
+    if not BARE.sub("", s).strip(" .-:;,!"):   # only "PASS" / "REJECT" (Studio's fix, Grok Bot 2026-12-16)
+        return "(no reason given)", True
     return (s, False) if len(s) >= 3 else ("(no reason given)", True)
 
 
@@ -128,7 +131,9 @@ class Inspector:
             if extra.get("notes"):   # ChatGPT's own verdict and reason (Koda's verdict is the final one)
                 rec["koda_notes"] = extra["notes"]
             if v == "REJECT" and item.get("real") and recognisability_only(clean):
-                rec.update(verdict="PASS", overridden="REJECT",
+                log_line = f"[{item['n']:02d}] video QC: REJECT flipped to PASS (real footage, recognisability only): {clean[:160]}"
+                self.log(log_line)
+                rec.update(verdict="PASS", overridden="REJECT", reason_original=clean[:300],
                            reason=f"GREEN - a known person in licensed real footage is cleared (Tariq, 2026-12-16): {clean}"[:300])
             if v is None:
                 self.fails += 1

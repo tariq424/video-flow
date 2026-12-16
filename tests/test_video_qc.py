@@ -352,6 +352,7 @@ def test_a_known_person_in_real_footage_is_green_but_never_in_an_ai_clip():
     famous = "The clip clearly shows a recognisable real person, a famous public figure, at a podium."
     r = _one(famous, real=True)
     assert r["verdict"] == "PASS" and r["overridden"] == "REJECT" and r["reason"].startswith("GREEN")
+    assert r["reason_original"] == famous.rstrip(".")
     assert _one(famous, real=False)["verdict"] == "REJECT"                       # AI-made: the people rule stands
 
 
@@ -359,3 +360,9 @@ def test_wrong_person_or_subject_is_still_a_reject_on_real_footage():
     assert _one("The prompt asks for Trump in a suit; the clip shows a different man, a recognisable actor, in the same attire.",
                 real=True)["verdict"] == "REJECT"
     assert _one("A high-school diploma is shown instead of a building certificate.", real=True)["verdict"] == "REJECT"
+
+
+def test_a_bare_verdict_word_is_no_reason():
+    for bare in ("REJECT", "PASS.", "Verdict: REJECT", "green"):
+        assert vqc.clean_reason(bare) == ("(no reason given)", True), bare
+    assert vqc.clean_reason("REJECT: a phone is the focus")[1] is False
