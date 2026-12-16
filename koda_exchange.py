@@ -26,9 +26,12 @@ from pathlib import Path
 REPO = Path(r"F:\code\claude-exchange")
 BATCH = "stock-request-batch/1"
 RESULT = "stock-result/1"
-# owner 2026-12-16: no limit on Koda's stock (or QC) asks. Her only cap is image GENERATION, 12 per job - the factory
-# does not ask her for generated images.
-KODA_IMAGE_GEN_MAX = 12
+# owner 2026-12-16 + speed spec item 6: no limit on anything Koda does - stock clips, stills found by any search, and
+# images she makes. Each picture beat gets ONE open ask covering all three kinds; she answers with one of them.
+KODA_IMAGE_GEN_MAX = 12   # her own note; the factory does not cap it
+KINDS = ("video", "still", "made")   # a found clip, a found still, an image she made (made = AI-made)
+MADE_ORIGIN = re.compile(r"\b(made|generated|ai|created)\b", re.I)
+RATE = re.compile(r"rate.?limit|too many requests|\b429\b|quota", re.I)
 BATCH_SIZE = 6
 LICENCE = ("any licence that allows commercial use: free stock licence, public domain, CC0 or CC BY (credit given); "
            "report its exact name and version (e.g. 'CC BY-SA 4.0') - a clip whose licence does not allow changes is shown unchanged")
@@ -39,6 +42,27 @@ STYLE = re.compile(r"\b(16:9|9:16|photorealistic|cinematic( lighting)?|shallow d
 
 def log(msg):
     print(msg, flush=True)
+
+
+# --- per-job switch (speed spec item 6) -------------------------------------------------------------------------------
+# A kind of Koda request ("picture" asks, "qc" checks) that fails - 0 of N answered usefully, errors, or a rate limit -
+# is off for the rest of the job: those beats go on to the next rung and nothing keeps pounding Koda. reset_job() at
+# the start of every job turns every kind back on.
+OFF = {}
+
+
+def reset_job():
+    OFF.clear()
+
+
+def is_off(kind):
+    return kind in OFF
+
+
+def switch_off(kind, why):
+    if kind not in OFF:
+        OFF[kind] = why
+        log(f"KODA {kind.upper()} ASKS OFF FOR THIS JOB - {why}; those beats go on to the next rung")
 
 
 def _git(*args, timeout=90):
@@ -55,9 +79,13 @@ def _tidy(t):
 
 def send(video_id, needs, target_dir):
     """needs: [{n, query, shot, person}] -> the batch record {video, requests: {n: entry}} (saved by the caller), or None.
-    Named people first, one search term asked once; no count cap (owner 2026-12-16). Never raises."""
+    Named people first, one search term asked once; no count cap (owner 2026-12-16). One open ask per beat covers a
+    clip, a found still or (not for a named person) an image Koda makes. Never raises."""
     try:
         if not available() or not needs:
+            return None
+        if is_off("picture"):
+            log(f"Koda: {len(needs)} picture ask(s) not sent - picture asks are off for this job ({OFF['picture']})")
             return None
         seen, people, rest = set(), [], []
         for x in needs:
@@ -76,14 +104,21 @@ def send(video_id, needs, target_dir):
             e = {"request_id": rid, "beat": f"s{int(x['n']):02d}", "kind": "explainer", "query": q,
                  "shot": _tidy(x.get("shot"))[:300], "orient": "landscape", "min_secs": 5, "min_height": 240,
                  "prefer_height": 1080, "low_res_ok": True, "licence": LICENCE,
-                 "ask": f"Find a free stock video of {q} that allows commercial use.", "people_allowed": True,
-                 "fallback_used": "planned", "target_path": str(target_dir / f"koda_s{int(x['n']):02d}.mp4")}
+                 "kinds": list(KINDS),
+                 "ask": (f"Find a free stock video of {q} that allows commercial use. If there is none, a still found by "
+                         f"any search (Wikimedia Commons or other) under such a licence will do; if there is none of "
+                         f"those either, make an image of it. Send ONE: say its kind (video / still / made), its "
+                         f"source_url, and its licence (found) or origin \"made\"."),
+                 "people_allowed": True,
+                 "fallback_used": "planned", "target_path": str(target_dir / f"koda_s{int(x['n']):02d}.mp4"),
+                 "target_image_path": str(target_dir / f"koda_s{int(x['n']):02d}.jpg")}
             if x.get("person"):
                 p = x["person"]
-                e.update(person=p, must_show=p, unmodified=True,
+                e.update(person=p, must_show=p, unmodified=True, kinds=["video", "still"],
                          ask=(f"Find a free video of {p} - {q} - that allows commercial use (public domain, CC0 or CC BY; "
-                              f"government / press-pool / archive footage is ideal). It must show {p} themself, never a "
-                              f"lookalike or an actor. It will be used with credit."))
+                              f"government / press-pool / archive footage is ideal), or else a found photo of {p} under "
+                              f"such a licence. It must show {p} themself, never a lookalike or an actor, and never a "
+                              f"made image. Say its kind (video / still), source_url and licence. It will be used with credit."))
             entries[int(x["n"])] = e
         _git("pull", "--rebase", "--autostash")
         stamp, files = time.strftime("%H%M%S"), []
@@ -105,6 +140,7 @@ def send(video_id, needs, target_dir):
         log(f"Koda: asked for {len(reqs)} stock clip(s) in {len(files)} batch(es)"
             + ("" if p.returncode == 0 else f" - push failed ({(p.stderr or '')[:100]}); Koda will not see them"))
         if p.returncode != 0:
+            switch_off("picture", "the ask could not be pushed")
             return None
         return {"video": video_id, "batches": files, "at": time.time(), "requests": {str(k): v for k, v in entries.items()}}
     except Exception as e:
@@ -126,30 +162,52 @@ def _decodes(p):
     return r.returncode == 0 and "," in r.stdout
 
 
+def _same(a, b):
+    return bool(b) and str(a).lower().replace("/", "\\") == str(b).lower().replace("/", "\\")
+
+
+def result_kind(e, res):
+    """video / still / made: what Koda sent (her `kind`, else `origin`, else the file it went to). Made = AI-made."""
+    k = str(res.get("kind") or "").lower().strip()
+    if k in KINDS:
+        return k
+    if MADE_ORIGIN.search(str(res.get("origin") or "")):
+        return "made"
+    return "still" if _same(res.get("target_path"), e.get("target_image_path")) else "video"
+
+
 def verify(e, res):
-    """A delivered result -> (ok, why): the file is at our target_path, bytes + sha256 match, it decodes, licence OK."""
+    """A delivered result -> (ok, why): the file is at our target path for its kind, bytes + sha256 match, it decodes,
+    the licence allows commercial use (found), no made image for a named person."""
     p = Path(res.get("target_path") or "")
     if res.get("schema") != RESULT:
         return False, "not a stock-result/1 file"
-    if str(p).lower().replace("/", "\\") != str(e["target_path"]).lower().replace("/", "\\"):
-        return False, f"delivered to {p}, not {e['target_path']}"
+    kind = result_kind(e, res)
+    want = e["target_path"] if kind == "video" else e.get("target_image_path")
+    if kind not in (e.get("kinds") or ["video"]):
+        return False, f"a {kind} was not asked for this beat"
+    if not _same(p, want):
+        return False, f"delivered to {p}, not {want}"
     if not p.is_file():
         return False, "the file is not at target_path"
-    if NONCOMMERCIAL.search(str(res.get("licence") or res.get("license") or "")):
+    if kind != "made" and NONCOMMERCIAL.search(str(res.get("licence") or res.get("license") or "")):
         return False, f"licence does not allow commercial use ({res.get('licence')})"
     if res.get("bytes") and p.stat().st_size != int(res["bytes"]):
         return False, "byte count differs"
     if res.get("sha256") and _sha256(p) != str(res["sha256"]).lower():
         return False, "sha256 differs"
     if not _decodes(p):
-        return False, "the clip does not decode"
+        return False, f"the {'clip' if kind == 'video' else 'image'} does not decode"
     return True, "verified"
 
 
-def credit(res):
+def credit(res, kind="video"):
+    if kind == "made":
+        return "Image: AI-generated"
     src = str(res.get("source") or "stock").strip()
     lic = str(res.get("licence") or res.get("license") or "").strip()
-    return f"Video: {src}" + (f", {lic}" if lic else "") + (f" ({res.get('page_url')})" if res.get("page_url") else "")
+    url = res.get("page_url") or res.get("source_url")
+    return f"{'Video' if kind == 'video' else 'Photo'}: {src}" + (f", {lic}" if lic else "") + (f" ({url})" if url else "")
 
 
 def collect(batch, wait_s=480, every=30, got=None, stop=None):
@@ -159,6 +217,7 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
     got, done = ({} if got is None else got), set()
     if not batch:
         return got
+    errors = 0
     reqs = {int(k): v for k, v in (batch.get("requests") or {}).items()}
     t0 = time.time()
     while True:
@@ -174,17 +233,27 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
                 continue
             done.add(n)
             try:
-                res = json.loads(rf.read_text(encoding="utf-8"))
+                res = json.loads(rf.read_text(encoding="utf-8-sig"))   # her files can carry a BOM
             except ValueError:
                 log(f"[{n:02d}] Koda: unreadable result")
+                errors += 1
                 continue
             if res.get("status") != "delivered":
-                log(f"[{n:02d}] Koda: {res.get('status')} ({str(res.get('notes') or res.get('error') or '')[:80]})")
+                note = str(res.get("notes") or res.get("error") or "")
+                log(f"[{n:02d}] Koda: {res.get('status')} ({note[:80]})")
+                if res.get("status") == "rate_limited" or RATE.search(note):
+                    switch_off("picture", f"rate limit ({note[:80]})")
+                elif res.get("status") == "error":
+                    errors += 1
                 continue
+            kind = result_kind(e, res)
             ok, why = verify(e, res)
-            log(f"[{n:02d}] Koda: {res.get('source')} {res.get('licence') or res.get('license') or ''} - {why}")
+            log(f"[{n:02d}] Koda: {kind} {res.get('source')} {res.get('licence') or res.get('license') or res.get('origin') or ''} - {why}")
             if ok:
-                got[n] = (Path(e["target_path"]), res)
+                res["kind"] = kind
+                got[n] = (Path(res["target_path"]), res)
+        if is_off("picture"):
+            break
         if len(done) == len(reqs):
             break
         left = wait_s - (time.time() - t0)
@@ -193,11 +262,15 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
             break
         if left <= 0:
             log(f"Koda: {len(reqs) - len(done)} request(s) still open after {wait_s // 60} min - those scenes go on down the rungs")
+            if not done:
+                switch_off("picture", f"0 of {len(reqs)} answered in {wait_s // 60} min")
             break
         if stop is not None:
             stop.wait(min(every, left))
         else:
             time.sleep(min(every, left))
+    if not got and done and len(done) == len(reqs) and errors == len(done):
+        switch_off("picture", f"all {len(done)} answer(s) were errors")
     return got
 
 
@@ -359,7 +432,7 @@ def stock_open(max_age_s=1200, now=None):
             if f.name.startswith(("qc_", "info_")) or now - f.stat().st_mtime > max_age_s:
                 continue
             try:
-                reqs = json.loads(f.read_text(encoding="utf-8")).get("requests") or []
+                reqs = json.loads(f.read_text(encoding="utf-8-sig")).get("requests") or []
             except ValueError:
                 continue
             out += [r["request_id"] for r in reqs if r.get("kind") != QC_KIND and r.get("request_id")
