@@ -1666,6 +1666,7 @@ def cmd_visuals(target):
     t = Path(target)
     rec = jt.Recorder(t, _beat_now, job=jt.load(t).get("job"))
     vl.reset_judge()   # speed spec item 3: one judgement per candidate per job
+    vl.reset_spin()    # speed spec item 5: rungs switched off last job are back on
     import koda_exchange as _kx
     _kx.reset_job()    # speed spec item 6: a kind of Koda ask switched off last job is back on
     TIMING.update(rec=rec, ladder=None)
@@ -1682,7 +1683,8 @@ def cmd_visuals(target):
             lad = TIMING["ladder"]
             if lad is None:
                 lad = json.loads((t / "ladder.json").read_text(encoding="utf-8")) if (t / "ladder.json").is_file() else {}
-            d = rec.save(lad, judge=vl.judge_stats())
+            d = rec.save(lad, judge=vl.judge_stats(),
+                         trips=list(vl.SPIN["trips"]) + [{"rung": f"koda {k}", "why": w} for k, w in _kx.OFF.items()])
             rungs, _, slow = jt.summarize(d)
             log(f"timing: pictures {d['visuals_s'] / 60:.1f} min; " + ", ".join(
                 f"{k} {v['tries']}x/{v['total_s']:.0f}s" for k, v in sorted(rungs.items(), key=lambda x: -x[1]["total_s"])[:6])
@@ -1957,8 +1959,8 @@ def _visuals(target):
 
         if left and vl.CF_EXHAUSTED:
             skipped("cloudflare", "today's free allowance is used up")
-        for k in range(2):
-            if not left or vl.CF_EXHAUSTED:
+        for k in range(1):   # speed spec item 5: no second call with the same prompt (it was two tries)
+            if not left or vl.CF_EXHAUSTED or vl.spin_off("cloudflare"):
                 break
             log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
             res = vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=300)
@@ -2218,27 +2220,18 @@ def _visuals(target):
             sc.update(narration=s["narration"], visual=s["prompt"])
             vl.TRACE = ladder.setdefault(s["n"], {"tried": []})["tried"]
             _stylized(t, s, sc, sc, meta)
-    # owner 2026-12-14 ("keep trying till success"): the last rungs go round again (a busy or failing service often
-    # answers a minute later) and the very last net is a lit card, so a shot is never left empty and the run never stops
-    for rnd in range(3):
-        miss = [s for s in rows if not _have(meta, t, s)]
-        if not miss:
+    # speed spec item 5 (no retries of the same call with the same input; nothing waits): the last nets run ONCE -
+    # an unchecked Cloudflare stand-in, then the lit card below, so a shot is never left empty and the run never stops.
+    # (Was three rounds 20 s apart, 2026-12-14, repeating the same prompts.)
+    for s in [s for s in rows if not _have(meta, t, s)]:
+        if vl.CF_EXHAUSTED or vl.spin_off("cloudflare"):
             break
-        if rnd:
-            log(f"pictures: {len(miss)} shot(s) still empty - the last rungs again (round {rnd + 1} of 3)")
-            time.sleep(20)
-        for s in miss:
-            try:
-                vl.cloudflare_still(s["prompt"], t / s["asset"], acct)
-                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "cloudflare-unchecked", "ts": now()}
-                log(f"[{s['n']:02d}] stand-in Cloudflare still (unchecked)")
-                continue
-            except Exception as e:
-                log(f"[{s['n']:02d}] stand-in failed: {str(e)[:100]}")
-            if rnd and s["asset"].endswith(".jpg"):
-                sc = dict(p["scenes"][s["n"] - 1]) if s["n"] - 1 < len(p["scenes"]) else {}
-                sc.update(narration=s["narration"], visual=s["prompt"])
-                _stylized(t, s, sc, sc, meta)
+        try:
+            vl.cloudflare_still(s["prompt"], t / s["asset"], acct)
+            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "cloudflare-unchecked", "ts": now()}
+            log(f"[{s['n']:02d}] stand-in Cloudflare still (unchecked)")
+        except Exception as e:
+            log(f"[{s['n']:02d}] stand-in failed: {str(e)[:100]}")
     for s in rows:
         if not _have(meta, t, s) and s["asset"].endswith(".jpg"):
             _card_still(t / s["asset"], s["n"])
