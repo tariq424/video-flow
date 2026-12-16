@@ -1666,6 +1666,8 @@ def cmd_visuals(target):
     t = Path(target)
     rec = jt.Recorder(t, _beat_now, job=jt.load(t).get("job"))
     vl.reset_judge()   # speed spec item 3: one judgement per candidate per job
+    import koda_exchange as _kx
+    _kx.reset_job()    # speed spec item 6: a kind of Koda ask switched off last job is back on
     TIMING.update(rec=rec, ladder=None)
     for name, label, hit in TIMED:
         rec.wrap(vl, name, label, hit)
@@ -2070,7 +2072,9 @@ def _visuals(target):
         t_sent = time.time()
         late = kx.send(vid, needs, t / "topic_tmp" / "koda") if needs else None
         pend_n = {n for n, _, _ in pending}
-        reqs = {k: v for k, v in dict(early["requests"], **((late or {}).get("requests") or {})).items() if int(k) in pend_n}
+        slots = {r["n"] for r in _rows(t)[1]}   # speed spec item 6: only beats that still have a picture slot
+        reqs = {k: v for k, v in dict(early["requests"], **((late or {}).get("requests") or {})).items()
+                if int(k) in pend_n and int(k) in slots}
         batch = {"video": (late or early).get("video", vid), "requests": reqs} if reqs else None
         if early["requests"] and not late:
             t_sent = early.get("at", t_sent)   # only the early batch: its own clock
@@ -2106,26 +2110,34 @@ def _visuals(target):
                     if n not in got:
                         continue
                     path, res = got[n]
+                    kind = res.get("kind") or "video"   # video / still / made (speed spec item 6; made = AI-made)
                     fr = tmp / "koda_check.jpg"
                     person = (real.get("people") or [""])[0]
                     vl.TRACE = ladder[n]["tried"]
-                    if person:
+                    if kind == "made" and person:
+                        ok, why = False, "a made image never stands in for a named person"
+                    elif kind != "video":
+                        ok, why = vl.check(path, sc["narration"], real.get("visual", ""), person=person,
+                                           avoid=real.get("avoid", ""), ai_made=kind == "made")
+                    elif person:
                         ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
                     else:
                         dur = vl.clip_duration(path)
                         ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
-                    log(f"[{n:02d}] Koda's clip: {why}")
+                    log(f"[{n:02d}] Koda's {'clip' if kind == 'video' else 'made image' if kind == 'made' else 'still'}: {why}")
                     if not ok:
                         continue
-                    text = _set_video_tag(t, n, True)
+                    text = _set_video_tag(t, n, kind == "video")
                     text, rows_now = _rows(t)
                     sv = next(r for r in rows_now if r["n"] == n)
-                    fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]},
-                                   Path(path).read_bytes(), "stock")
-                    meta[sv["asset"]]["credit"] = kx.credit(res)
+                    if not fg._save_asset(t, meta, {"n": n, "mode": sv["mode"], "asset": sv["asset"], "hash": sv["hash"]},
+                                          Path(path).read_bytes(), "koda made" if kind == "made" else "stock"):
+                        continue
+                    meta[sv["asset"]]["credit"] = kx.credit(res, kind)
                     meta[sv["asset"]]["via"] = "koda"
-                    credits.append(kx.credit(res))
-                    log(f"[{n:02d}] Koda's clip replaces the AI picture")
+                    meta[sv["asset"]]["origin"] = "made" if kind == "made" else "found"
+                    credits.append(kx.credit(res, kind))
+                    log(f"[{n:02d}] Koda's {kind} replaces the AI picture")
         fg._save_meta(t, meta)
 
     made_video = 0
