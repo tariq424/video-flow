@@ -238,7 +238,7 @@ def start_shadow(t, job_id, items, timeout_s=180, log=print):
     lf = t / "ladder.json"
     job = {"t": str(t), "job": job_id, "timeout_s": int(timeout_s), "items": keep,
            "ladder_mtime": lf.stat().st_mtime if lf.is_file() else None, "factory_job": factory_job()[0],
-           "deadline": time.time() + len(keep) * (int(timeout_s) + 30) + 300}
+           "started": time.time(), "deadline": time.time() + len(keep) * (int(timeout_s) + 30) + 300}
     jf = d / "job.json"
     jf.write_text(json.dumps(job, indent=1), encoding="utf-8")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) \
@@ -255,7 +255,7 @@ def start_shadow(t, job_id, items, timeout_s=180, log=print):
 
 def wait_turn(stop, deadline, log=print, pending=None, every=30, sleep=time.sleep):
     """Video checks wait behind Koda's open stock asks (a running job's media comes first). -> True when it is our
-    turn, False when stopped or past the deadline while waiting."""
+    turn, False when stopped or past the deadline while waiting. `deadline` may be a callable (read on each turn)."""
     if pending is None:
         import koda_exchange as kx
         pending = kx.stock_open
@@ -264,7 +264,7 @@ def wait_turn(stop, deadline, log=print, pending=None, every=30, sleep=time.slee
         open_ = pending()
         if not open_:
             return True
-        if stop.is_set() or time.time() > deadline:
+        if stop.is_set() or time.time() > (deadline() if callable(deadline) else deadline):
             return False
         if not said:
             log(f"video QC: waiting behind {len(open_)} open stock ask(s) to Koda")
@@ -272,7 +272,7 @@ def wait_turn(stop, deadline, log=print, pending=None, every=30, sleep=time.slee
         sleep(every)
 
 
-def run_job(jf, ask=None, log=print, ended=job_ended_badly, pending=lambda: []):
+def run_job(jf, ask=None, log=print, ended=job_ended_badly, pending=lambda: [], sleep=time.sleep):
     jf = Path(jf)
     job = json.loads(jf.read_text(encoding="utf-8"))
     stop = StopFile(jf.parent)
@@ -283,7 +283,14 @@ def run_job(jf, ask=None, log=print, ended=job_ended_badly, pending=lambda: []):
                 else "its factory job was cancelled or failed" if ended(job.get("factory_job")) else "")
 
     for x in job["items"]:
-        why = why_stop() or ("" if wait_turn(stop, job.get("deadline", float("inf")), log, pending) else why_stop())
+        # Grok Bot 2026-12-16: time spent behind stock asks does not count - the deadline moves on by it; only a
+        # hard cap (3x the planned time) ends a wait that never clears
+        t_w = time.time()
+        base = job.get("deadline", float("inf"))
+        cap = base + 2 * max(0.0, base - job.get("started", base))
+        turn = wait_turn(stop, lambda: min(cap, base + (time.time() - t_w)), log, pending, sleep=sleep)
+        job["deadline"] = min(cap, base + (time.time() - t_w))
+        why = why_stop() or ("" if turn else why_stop() or "it waited behind stock asks past its longest allowed time")
         if why:   # the scenes left are recorded as not checked, so a gap in video_qc.json says why
             log(f"video QC (shadow): stopped before scene {x['n']:02d} - {why}")
             rest = job["items"][job["items"].index(x):]

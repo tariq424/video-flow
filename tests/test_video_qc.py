@@ -294,3 +294,32 @@ def test_stock_open_lists_unanswered_stock_asks_only(tmp_path, monkeypatch):
     (tmp_path / "stock_results" / "factory_V_s02.json").write_text("{}")
     assert kx.stock_open() == ["factory_V_s01"]
     assert kx.stock_open(now=time.time() + 5000) == []        # an old ask Koda never answered does not block forever
+
+
+def test_waiting_behind_stock_moves_the_deadline_on(tmp_path):
+    now = time.time()
+    clock = [now]
+    real_time = vqc.time.time
+    vqc.time.time = lambda: clock[0]
+    try:
+        n = [0]
+
+        def pending():   # stock is open for an hour: far past the 10-minute deadline, inside the 3x hard cap
+            n[0] += 1
+            clock[0] += 600
+            return ["factory_x_s01"] if n[0] < 7 else []
+
+        recs = vqc.run_job(_job(tmp_path, n_items=1, started=now - 1200, deadline=now + 600), ask=lambda *a, **k: ("PASS", "ok fine", 1),
+                           log=lambda m: None, ended=lambda j: False, pending=pending, sleep=lambda s: None)
+    finally:
+        vqc.time.time = real_time
+    assert [r["verdict"] for r in recs] == ["PASS"]   # waited out the stock asks and was still checked
+    clock[0] = now
+    vqc.time.time = lambda: clock[0]
+    try:
+        n[0] = -100   # stock never clears: the hard cap (3x the planned time) ends the wait, the scene is recorded
+        recs = vqc.run_job(_job(tmp_path, n_items=1, started=now - 1200, deadline=now + 600), ask=lambda *a, **k: ("PASS", "x", 1),
+                           log=lambda m: None, ended=lambda j: False, pending=pending, sleep=lambda s: None)
+    finally:
+        vqc.time.time = real_time
+    assert recs == [] and "not checked - past its deadline" in json.loads((tmp_path / "video_qc.json").read_text())[-1]["reason"]
