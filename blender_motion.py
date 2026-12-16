@@ -37,6 +37,8 @@ import glob
 import math
 import subprocess
 import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 math_ceil = math.ceil
 
@@ -56,6 +58,19 @@ SHOTS = ["establishing", "dolly-close", "tracking-pan", "zoom-tele",
 
 SUB_SHOT_MAX_S = 14      # one designed shot lasts at most this long
 UPSCALE_WIDTH = 2880
+BLENDER_WORKERS = max(1, int(os.environ.get("BLENDER_WORKERS", "3")))   # Blenders drawing shots side by side
+
+
+def _split_shots(shots, n):
+    """Shots -> at most n lists with about the same number of frames each (longest first, onto the lightest list)."""
+    n = max(1, min(n, len(shots)))
+    bins = [[] for _ in range(n)]
+    load = [0] * n
+    for sc in sorted(shots, key=lambda x: -x["frames"]):
+        k = load.index(min(load))
+        bins[k].append(sc)
+        load[k] += sc["frames"]
+    return [b for b in bins if b]
 
 BPY_TEMPLATE = r'''
 import bpy, json, sys, os, math
@@ -566,35 +581,57 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
         print(f"blender: {len(cfg_scenes)} sub-shot(s), {total_frames} frames "
               f"@ {fps}fps ({total_frames / fps:.2f}s)")
         import interlock   # the shared GPU lock (Video Studio's) for this render only; Blender's exit frees the VRAM
+        # Grok Bot's review 2026-12-15: one Blender drew 6347 frames one after another (~0.1 s each, ~11 min). The shots
+        # are independent (own frames_NN folder each), so BLENDER_WORKERS Blenders draw them side by side, same output.
+        chunks = _split_shots(cfg_scenes, BLENDER_WORKERS)
         gpu = interlock.gpu("Blender render, %d shot(s)" % len(cfg_scenes), log=lambda m: print("blender: " + m, flush=True))
-        done_scenes = 0
+        done = [0]
+        lock = threading.Lock()
         with gpu:
-            proc = subprocess.Popen(
-                [blender, "-b", "--python", bpy_path, "--", cfg_path],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                cwd=out_dir, text=True, encoding="utf-8", errors="replace")
+            procs = []
             try:
-                for line in proc.stdout:
-                    line = line.rstrip()
-                    if line.startswith("BLENDER_SCENE_DONE"):
-                        done_scenes += 1
-                        print(f"blender: shot {line.split()[1]} rendered "
-                              f"({done_scenes}/{len(cfg_scenes)})", flush=True)
-                    elif line.startswith("BLENDER_FRAMING"):
-                        print("blender: framing " + line.split(" ", 2)[2], flush=True)
-                    elif line.startswith("Fra:"):
-                        continue                  # per-frame spam - keep the log tight
-                proc.wait()
-            finally:
-                if proc.poll() is None:   # never release the GPU while our Blender still runs on it
-                    proc.kill()
-                    proc.wait()
-        if proc.returncode != 0:
-            raise RuntimeError(f"blender exited {proc.returncode} "
-                               f"({done_scenes}/{len(cfg_scenes)} shots rendered)")
+                for w, chunk in enumerate(chunks):
+                    cp = cfg_path if len(chunks) == 1 else os.path.join(out_dir, f"blender_cfg_{w}.json")
+                    if cp != cfg_path:
+                        with open(cp, "w", encoding="utf-8") as f:
+                            json.dump({"scenes": chunk, "out_dir": out_dir,
+                                       "width": width, "height": height, "fps": fps}, f, indent=1)
+                    procs.append(subprocess.Popen(
+                        [blender, "-b", "--python", bpy_path, "--", cp],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        cwd=out_dir, text=True, encoding="utf-8", errors="replace"))
+                if len(procs) > 1:
+                    print(f"blender: {len(procs)} Blender processes side by side", flush=True)
 
-        # encode each sub-shot's JPEG sequence, then clean the frames away
-        for sc in cfg_scenes:
+                def follow(proc):
+                    for line in proc.stdout:
+                        line = line.rstrip()
+                        if line.startswith("BLENDER_SCENE_DONE"):
+                            with lock:
+                                done[0] += 1
+                                print(f"blender: shot {line.split()[1]} rendered "
+                                      f"({done[0]}/{len(cfg_scenes)})", flush=True)
+                        elif line.startswith("BLENDER_FRAMING"):
+                            print("blender: framing " + line.split(" ", 2)[2], flush=True)
+                    proc.wait()
+
+                readers = [threading.Thread(target=follow, args=(pr,), daemon=True) for pr in procs]
+                for th in readers:
+                    th.start()
+                for th in readers:
+                    th.join()
+            finally:
+                for proc in procs:   # never release the GPU while one of our Blenders still runs on it
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+        bad = [pr.returncode for pr in procs if pr.returncode != 0]
+        if bad:
+            raise RuntimeError(f"blender exited {bad[0]} "
+                               f"({done[0]}/{len(cfg_scenes)} shots rendered)")
+
+        # encode each sub-shot's JPEG sequence, then clean the frames away (a few at a time)
+        def encode(sc):
             k = sc["n"]
             frames_dir = os.path.join(out_dir, "frames_%02d" % k)
             seq = sorted(glob.glob(os.path.join(frames_dir, "frame_*.jpg")))
@@ -616,6 +653,9 @@ def render_blender_storyboard(scenes, timeline_out, width=1920, height=1080, fps
             if r.returncode != 0 or not os.path.isfile(part):
                 raise RuntimeError(f"shot {k} encode failed: {r.stderr[:300]}")
             shutil.rmtree(frames_dir, ignore_errors=True)
+
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            list(ex.map(encode, cfg_scenes))   # the first failed encode raises here
 
     # assemble the timeline in PLAN order: sub-shot clips and spliced
     # files/orbits interleaved exactly as planned
