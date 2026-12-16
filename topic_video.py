@@ -349,7 +349,14 @@ def _plan_parts(ask_text, c, explainer, topic, notes, minutes, n_parts, words, r
 
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=max(1, min(len(parts), int(c.get("plan_workers", 4))))) as ex:
-        written = list(ex.map(lambda kp: write(*kp), enumerate(parts, 1)))   # in part order; a failed part raises here
+        futs = [ex.submit(write, k, part) for k, part in enumerate(parts, 1)]
+        written = []
+        for k, f in enumerate(futs, 1):
+            try:
+                written.append(f.result())
+            except (Exception, SystemExit) as e:   # Grok Bot's review: redo only the part that failed, once, alone
+                log(f"plan part {k}/{len(parts)}: failed ({str(e)[:120]}) - writing it again on its own")
+                written.append(write(k, parts[k - 1]))   # a second failure stops the plan, as before
     log(f"plan: {len(parts)} parts written side by side in {time.time() - t0:.0f} s")
     for p in written:
         have = {str(r.get("name", "")).lower() for r in out["references"]}

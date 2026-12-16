@@ -49,3 +49,21 @@ def test_parts_are_written_side_by_side_in_order(monkeypatch):
     assert "OPENS the video" in notes[1] and "ENDS the video" in notes[4]
     assert "continues straight on from part 1 (\"P1\"" in notes[2]          # neighbours known from the outline
     assert "leads into part 2 (\"P2\")" in notes[1] and "leads into part" not in notes[4]   # no mini-wrap mid-video
+
+
+def test_only_a_failed_part_is_written_again(monkeypatch):
+    outline = {"title": "T", "parts": [{"title": f"P{k}", "covers": f"covers {k}"} for k in range(1, 4)]}
+    monkeypatch.setattr(tv, "ask", lambda *a, **k: json.dumps(outline))
+    calls = []
+
+    def fake_once(ask_text, rules, ns, pw, label=""):
+        k = int(label.split()[1].split("/")[0])
+        calls.append(k)
+        if k == 2 and calls.count(2) == 1:
+            raise SystemExit("plan failed: DeepSeek did not return a usable plan twice")
+        return {"references": [], "scenes": [{"visual": f"v{k}-{i}", "narration": f"n{k}-{i}"} for i in range(ns)]}
+
+    monkeypatch.setattr(tv, "_plan_once", fake_once)
+    out = tv._plan_parts("ASK", dict(tv.DEFAULTS), "off", "topic", "notes", 12.0, 3, 1800, "rules")
+    assert sorted(calls) == [1, 2, 2, 3]                       # part 2 twice, the others once
+    assert [s["visual"][:2] for s in out["scenes"]][::len(out["scenes"]) // 3] == ["v1", "v2", "v3"]
