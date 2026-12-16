@@ -294,9 +294,11 @@ def clip_sheet(mp4, dur, out):
     return out.is_file()
 
 
-def check(image_path, narration, shot="", era=None, person="", avoid="", clip=False):
+def check(image_path, narration, shot="", era=None, person="", avoid="", clip=False, labels_ok=False):
     """-> (ok, reason). Fails closed: a picture that cannot be described or judged is not used.
-    clip=True: image_path is a 2x2 sheet of 4 frames from one clip (clip_sheet)."""
+    clip=True: image_path is a 2x2 sheet of 4 frames from one clip (clip_sheet).
+    labels_ok=True: a picture made in code (a STAGE scene) labels its objects on purpose - the text / sign / document
+    and overlay rules (meant for stock and photos) are skipped; it is judged on what it shows."""
     era = ERA if era is None else era
     try:
         b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
@@ -311,11 +313,11 @@ def check(image_path, narration, shot="", era=None, person="", avoid="", clip=Fa
     thing = str(j.get("thing", "")).lower()
     # 2026-11-22: a historical plaque (a green sign full of text) passed as "the Molasses Flood" because the model read
     # its words back as the description. Text-heavy pictures and signs/documents are never scene pictures.
-    if str(j.get("text_share", "")).strip().lower() == "lots" or re.search(
+    if not labels_ok and str(j.get("text_share", "")).strip().lower() == "lots" or not labels_ok and re.search(
             r"\b(sign|plaque|poster|document|page|map|newspaper|text|screenshot|diagram|chart|book|letter)\b", thing):
         return False, f"mostly text / a sign or document ({thing or seen[:60]})"
     seen = f"{thing}: {seen}" if thing else seen
-    if _yes(j.get("overlay")):
+    if _yes(j.get("overlay")) and not labels_ok:
         return False, f"text/watermark over the picture (shows {seen[:80]})"
     if _yes(j.get("garbled")):
         return False, f"garbled (shows {seen[:80]})"

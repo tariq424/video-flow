@@ -1291,7 +1291,65 @@ def _stage_take(t, s, clip, meta):
         _set_video_tag(t, n, True)
     _, rows_now = _rows(t)
     sv = next(r for r in rows_now if r["n"] == n)
-    return fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, Path(clip).read_bytes(), "stage")
+    ok = fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, Path(clip).read_bytes(), "stage")
+    if ok:
+        meta[sv["asset"]]["fit"] = stage_fit(t, s, clip)
+    return ok
+
+
+UNCHECKED = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit",
+             "card": "every picture rung failed - a plain lit card"}
+
+
+def review_reason(rec):
+    """A scene's meta record -> why its picture needs the owner's review, or None (review VF-R03).
+    A STAGE clip is ALWAYS listed: it stands in for a shot written for another medium (a photoreal scene), and the
+    owner's beat-QC spec (2026-12-15) says a substitution needs approval - "do not mark photoreal fidelity satisfied by
+    a diagram". stage_fit's verdict only says how well it fits, so the review can start with the worst ones."""
+    src = rec.get("source")
+    if src not in UNCHECKED:
+        return None
+    fit = rec.get("fit") if src == "stage" else None
+    if fit:
+        if not fit.get("ok"):
+            return f"a 3D scene in place of the shot; the judge did not pass it: {fit.get('why', '')}"[:220]
+        if fit.get("weak"):
+            return f"a 3D scene in place of the shot; a weak pass (names nothing of the line): {fit.get('why', '')}"[:220]
+        return f"a 3D scene in place of the shot (medium changed); the judge found it related: {fit.get('why', '')}"[:220]
+    return UNCHECKED[src]
+
+
+def stage_fit(t, s, clip):
+    """Grok Bot's review 2026-12-15: a STAGE scene was listed for review only as 'not checked for fit'. Its clip is now
+    looked at like a stock clip (4-frame sheet, vision model + judge). The clip is KEPT either way - it is already the
+    last good medium for this shot - but the verdict decides whether it still needs the owner's review.
+    -> {"ok": bool, "why": str}"""
+    sheet = Path(t) / "topic_tmp" / f"stage_fit_{s['n']:02d}.jpg"
+    try:
+        sheet.parent.mkdir(parents=True, exist_ok=True)
+        if not vl.clip_sheet(clip, vl.clip_duration(clip), sheet):
+            return {"ok": False, "why": "no frames could be read"}
+        ok, why = vl.check(sheet, s["narration"], s.get("prompt", ""), clip=True, labels_ok=True)   # labels are by design
+    except Exception as e:
+        ok, why = False, f"check failed ({type(e).__name__}: {str(e)[:80]})"
+    vl.log(f"    stage fit: {why}")
+    fit = {"ok": bool(ok), "why": str(why)[:200]}
+    if ok and not _shares_a_noun(s.get("narration", "") + " " + s.get("prompt", ""), why):
+        fit["weak"] = True   # Grok Bot's review: a pass that names nothing of the beat may be the judge being lenient
+    return fit
+
+
+_STOP = set("""about after again against also among another around because been before being between both cannot could
+during each every first from further have having here into itself just like made make many more most much must only other
+over same shot should shows since some such than that their them then there these they this those through under until very
+were what when where which while with would your scene video picture image frames frame clip""".split())
+
+
+def _shares_a_noun(beat, seen):
+    """Does the judge's description name at least one content word (5+ letters) of the beat?"""
+    words = lambda x: {w for w in re.findall(r"[a-z]{5,}", x.lower()) if w not in _STOP}
+    a, b = words(beat), words(seen)
+    return bool(a & b) or any(x[:5] == y[:5] for x in a for y in b)
 
 
 def _stage_ahead(t, p, flow_rows, meta):
@@ -1997,11 +2055,8 @@ def cmd_visuals(target):
     log(f"visuals by source: {by_src}; Veo clips made: {made_video} (today {veo_today(t)[0]} of {daily})")
     # review VF-R03 (2026-12-14): a picture no judge passed is never silently "done" - the unchecked stand-in, and a
     # STAGE scene (it is checked for drawing something, not for showing the right thing), are listed for review
-    unchecked = {"cloudflare-unchecked": "a stand-in no judge passed", "stage": "a 3D scene, not checked for fit",
-                 "card": "every picture rung failed - a plain lit card"}
-    review = [{"scene": s["n"], "source": (meta.get(s["asset"]) or {}).get("source"),
-               "why": unchecked[(meta.get(s["asset"]) or {}).get("source")]}
-              for s in rows if (meta.get(s["asset"]) or {}).get("source") in unchecked]
+    review = [{"scene": s["n"], "source": (meta.get(s["asset"]) or {}).get("source"), "why": review_reason(meta.get(s["asset"]) or {})}
+              for s in rows if review_reason(meta.get(s["asset"]) or {})]
     (t / "review_needed.json").write_text(json.dumps(review, indent=1), encoding="utf-8")
     for r in review:
         ladder.setdefault(r["scene"], {"tried": []})["review"] = r["why"]
