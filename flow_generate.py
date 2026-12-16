@@ -335,15 +335,50 @@ def _last_frame(mp4, jpg):
     """Last frame of a clip as a still (the build continues the shot from it
     when the clip is shorter than its narration slot)."""
     # 2026-12-14: on some stock files the frame 0.2 s before the end decodes to nothing (the build then stopped for want
-    # of scene_NN.jpg) - step back further until a frame comes out; full-range pixels so the JPEG encoder always opens
-    for back in ("0.2", "1", "2", "4"):
+    # of scene_NN.jpg) - step back further until a frame comes out; full-range pixels so the JPEG encoder always opens.
+    # 2026-12-16: a clip that fades out ends on an all-black frame (scene 33 of two renders) - the camera would then
+    # move over black for the rest of the slot, so a black frame is skipped too; kept only if every try is black.
+    black = None
+    try:   # never step back past the clip's start
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                    str(mp4)], capture_output=True, text=True).stdout.strip() or 0)
+    except ValueError:
+        dur = 0.0
+    for back in ("0.2", "1", "2", "4", "6"):
+        if dur and float(back) >= dur and back != "0.2":
+            break
         Path(jpg).unlink(missing_ok=True)
         r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-sseof", "-" + back, "-i", str(mp4),
                             "-vf", "scale=out_range=full,format=yuvj420p", "-frames:v", "1", "-q:v", "2", str(jpg)],
                            capture_output=True, text=True)
         if r.returncode == 0 and Path(jpg).is_file() and Path(jpg).stat().st_size > 0:
-            return True
+            if not _all_black(jpg):
+                return True
+            black = black or Path(jpg).read_bytes()
+    if black:
+        Path(jpg).write_bytes(black)
+        return True
     return False
+
+
+def _all_black(jpg, mean_max=8, top_max=24):
+    """True only for a truly black frame (a fade-out): very low mean AND even the brightest pixels dark (99.9th
+    percentile). A dark night shot has lights, screens or a moon, so it is never "black". False when unreadable."""
+    try:
+        from PIL import Image
+        with Image.open(jpg) as im:
+            h = im.convert("L").resize((192, 108)).histogram()
+        n = sum(h)
+        mean = sum(i * c for i, c in enumerate(h)) / n
+        acc, top = 0, 0
+        for i, c in enumerate(h):
+            acc += c
+            if acc >= 0.999 * n:
+                top = i
+                break
+        return mean <= mean_max and top <= top_max
+    except Exception:
+        return False
 
 
 def _save_asset(target_path, meta, t, data, source):
