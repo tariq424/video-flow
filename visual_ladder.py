@@ -46,7 +46,28 @@ OK_LIC = {"cc0": 0, "pdm": 0, "by": 1, "by-sa": 2}
 LIC_NAME = {"cc0": "CC0", "pdm": "Public domain", "by": "CC BY", "by-sa": "CC BY-SA"}
 MIN_W = 1200
 FAST_MODEL = "deepseek-chat"   # judge + ranking: a short yes/no answer needs no thinking (0.6 s vs 26 s, 2026-12-13)
-TOP = 6                        # candidates per shot that get downloaded and looked at
+TOP = 6                        # candidates per shot that get ranked and may be looked at
+PRE_TOP = 3                    # Grok Bot's review 2026-12-15: of those, only the best 3 are downloaded up front. Job
+                               # 20261215_011838 downloaded 735 candidates in 615 s and looked at 153; 62 of 66 stock
+                               # winners were in the top 3. The rest are fetched only for a shot whose first 3 all fail.
+MORE = {}                      # (rung, shot key) -> (candidates not downloaded yet, folder, next index)
+
+
+def _later(kind, scene, rest, d, start):
+    """Keep the ranked candidates that were not downloaded up front, for _batches."""
+    if rest:
+        MORE[(kind, _skey(scene))] = (rest, d, start)
+
+
+def _batches(kind, scene, first, getter):
+    """The downloaded candidates, then - only if none of them was taken - the rest, downloaded now."""
+    yield first or []
+    m = MORE.pop((kind, _skey(scene)), None)
+    if m:
+        rest = [c for c in m[0] if not taken(c[1] if kind == "person" else c)]
+        if rest:
+            log(f"    {kind}: none of the first {m[2]} fit - fetching {len(rest)} more")
+            yield getter(rest, m[1], m[2])
 
 
 TRACE = []   # every rung attempt of the current scene ("photo commons: does not fit ..."), read by topic_video
@@ -564,13 +585,18 @@ def stock_prefetch(scene, d):
         return []
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
+    _later("stock", scene, cands[PRE_TOP:], d, PRE_TOP)
+    return _stock_get(cands[:PRE_TOP], d, 0)
 
+
+def _stock_get(cands, d, start):
+    """Download stock candidates (preview + 4-frame sheet) -> [(c, mp4, sheet)]."""
     def prep(ic):
         i, c = ic
         mp4, sheet = d / f"stock_{i}.mp4", d / f"stock_{i}.jpg"
         return (c, mp4, sheet) if _fetch_clip(c, mp4) and clip_sheet(mp4, c["dur"], sheet) else None
 
-    got = _parallel(prep, list(enumerate(cands)), workers=3, budget=150)
+    got = _parallel(prep, list(enumerate(cands, start)), workers=3, budget=150)
     for c, g in zip(cands, got):
         if not g:
             log(f"    stock {c['src']}: could not be downloaded in time")
@@ -618,10 +644,10 @@ def hd_fetch(budget=600):
 def stock_video(scene, out_mp4, ask, tmp):
     k = _skey(scene)
     items = PRE[k].get("stock") if k in PRE and "stock" in PRE[k] else stock_prefetch(scene, Path(tmp) / "stock_live")
-    if not items:
+    if not items and ("stock", k) not in MORE:
         return None
     with vision_session("stock clips"):
-        for c, mp4, sheet in items:
+        for c, mp4, sheet in (x for b in _batches("stock", scene, items, _stock_get) for x in b):
             if taken(c) or not Path(sheet).is_file():
                 continue
             ok, why = check(sheet, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""), clip=True)
@@ -639,6 +665,7 @@ def stock_video(scene, out_mp4, ask, tmp):
                 except Exception:
                     shutil.copyfile(mp4, out_mp4)
             claim(c)
+            MORE.pop(("stock", k), None)
             return c
     Path(out_mp4).unlink(missing_ok=True)
     return None
@@ -780,9 +807,17 @@ def person_prefetch(scene, d):
     """No GPU: free photos of each named person (Wikipedia lead image, Commons files named after them), downloaded."""
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
-    jobs = []
+    jobs, rest = [], []
     for name in [str(x).strip() for x in scene.get("people") or [] if str(x).strip()]:
-        jobs += [(name, c, d / f"person_{len(jobs) + i}.jpg") for i, c in enumerate([c for c in _person_candidates(name) if not taken(c)][:5])]
+        mine = [(name, c, d / f"person_{len(jobs) + len(rest) + i}.jpg")
+                for i, c in enumerate([c for c in _person_candidates(name) if not taken(c)][:5])]
+        jobs += mine[:PRE_TOP]   # 2026-12-15: 12 of 14 person winners were the first photo, 2 the second
+        rest += mine[PRE_TOP:]
+    _later("person", scene, rest, d, PRE_TOP)
+    return _person_get(jobs)
+
+
+def _person_get(jobs, d=None, start=0):
     got = _parallel(lambda j: _get_image(j[1], j[2]), jobs, workers=4, budget=90)
     return [(n, c, g) for (n, c, _), g in zip(jobs, got) if g]
 
@@ -794,9 +829,9 @@ def person_photo(scene, out_jpg):
         return None
     k = _skey(scene)
     items = PRE[k].get("person") if k in PRE and "person" in PRE[k] else person_prefetch(scene, Path(out_jpg).parent / "person_live")
-    if items:
+    if items or ("person", k) in MORE:
         with vision_session("person photos"):
-            for name, c, jpg in items:
+            for name, c, jpg in (x for b in _batches("person", scene, items, _person_get) for x in b):
                 if taken(c):
                     continue
                 ok, why = check(jpg, scene["narration"], person=name)
@@ -804,6 +839,7 @@ def person_photo(scene, out_jpg):
                 if ok:
                     shutil.copyfile(jpg, out_jpg)
                     claim(c)
+                    MORE.pop(("person", k), None)
                     return c
     Path(out_jpg).unlink(missing_ok=True)
     return None
@@ -834,16 +870,21 @@ def photo_prefetch(scene, d):
         return []
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
-    got = _parallel(lambda ic: _get_image(ic[1], d / f"photo_{ic[0]}.jpg"), list(enumerate(cands)), workers=3, budget=90)
+    _later("photo", scene, cands[PRE_TOP:], d, PRE_TOP)
+    return _photo_get(cands[:PRE_TOP], d, 0)
+
+
+def _photo_get(cands, d, start):
+    got = _parallel(lambda ic: _get_image(ic[1], d / f"photo_{ic[0]}.jpg"), list(enumerate(cands, start)), workers=3, budget=90)
     return [(c, g) for c, g in zip(cands, got) if g]
 
 
 def real_photo(scene, out_jpg, ask):
     k = _skey(scene)
     items = PRE[k].get("photo") if k in PRE and "photo" in PRE[k] else photo_prefetch(scene, Path(out_jpg).parent / "photo_live")
-    if items:
+    if items or ("photo", k) in MORE:
         with vision_session("photos"):
-            for c, jpg in items:
+            for c, jpg in (x for b in _batches("photo", scene, items, _photo_get) for x in b):
                 if taken(c):
                     continue
                 ok, why = check(jpg, scene["narration"], scene.get("visual", ""), avoid=scene.get("avoid", ""))
@@ -851,6 +892,7 @@ def real_photo(scene, out_jpg, ask):
                 if ok:
                     shutil.copyfile(jpg, out_jpg)
                     claim(c)
+                    MORE.pop(("photo", k), None)
                     return c
     Path(out_jpg).unlink(missing_ok=True)
     return None
@@ -873,12 +915,14 @@ def prefetch(scene, d, rungs=("person", "stock", "photo")):
     if gen != PRE_GEN[0]:
         return 0   # too late: the run has moved on and cleared the cache
     PRE[k] = got
-    return sum(len(v) for kk, v in got.items() if kk != "log")
+    later = sum(len(MORE[(r, k)][0]) for r in ("person", "stock", "photo") if (r, k) in MORE)   # fetched on demand
+    return sum(len(v) for kk, v in got.items() if kk != "log") + later
 
 
 def clear_prefetch():
     PRE_GEN[0] += 1
     PRE.clear()
+    MORE.clear()
 
 
 def replay(scene):
