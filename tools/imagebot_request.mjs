@@ -65,7 +65,13 @@ async function takeLock(lock, deadline) {
       const fd = fs.openSync(lock, 'wx'); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
       return true;
     } catch {
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS || holderGone(lock)) { fs.rmSync(lock, { force: true }); continue; } } catch {}
+      try {
+        const old = Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS, gone = !old && holderGone(lock);
+        if (old || gone) {   // which rule fired goes to stderr (a reused PID falls back to the 10-minute rule)
+          process.stderr.write(`imagebot lock: stale (${old ? 'older than 10 min' : 'its holder PID is not running'}) - taken over\n`);
+          fs.rmSync(lock, { force: true }); continue;
+        }
+      } catch {}
       if (Date.now() >= deadline) return false;
       await sleep(500);
     }

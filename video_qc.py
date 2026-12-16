@@ -31,6 +31,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MODES = ("off", "shadow", "enforce")
 FAILS_OFF = 3
+# licensed real footage: the people a beat names may appear. Everything else (Flow/Veo, STAGE, ImageBot, Grok, Bing,
+# Cloudflare, stylized, unknown) counts as AI-made: no recognisable real person at all.
+REAL_SOURCES = {"stock", "photo", "own clip", "archive", "legal", "public-domain"}
+FACTORY = "http://127.0.0.1:42078"
+
+
+def is_real(source):
+    return str(source or "").strip().lower() in REAL_SOURCES
 
 
 def mode_of(c):
@@ -49,7 +57,8 @@ def targets(rows, meta, t, info, flagged=()):
         avoid, people = info(s["n"])
         out.append({"n": s["n"], "clip": str(clip), "prompt": s.get("prompt", ""), "narration": s.get("narration", ""),
                     "avoid": avoid or "", "people": list(people or []),
-                    "source": (meta.get(s["asset"]) or {}).get("source", "?"), "flagged": s["n"] in set(flagged)})
+                    "source": (meta.get(s["asset"]) or {}).get("source", "?"), "flagged": s["n"] in set(flagged),
+                    "real": is_real((meta.get(s["asset"]) or {}).get("source"))})
     out.sort(key=lambda x: (not x["flagged"], x["n"]))
     return out
 
@@ -57,11 +66,12 @@ def targets(rows, meta, t, info, flagged=()):
 class Inspector:
     """One check at a time. ask(rid, clip, prompt, narration, avoid, people, timeout_s) -> (verdict|None, why, secs)."""
 
-    def __init__(self, job_id, mode="shadow", timeout_s=180, ask=None, log=print):
+    def __init__(self, job_id, mode="shadow", timeout_s=180, ask=None, log=print, stop=None):
         if ask is None:
             import koda_exchange as kx
             ask = kx.qc_ask
         self.job_id, self.mode, self.timeout_s, self.ask, self.log = job_id, mode, int(timeout_s), ask, log
+        self.stop = stop   # anything with is_set(): the background run's stop file
         self.fails, self.off, self.records = 0, None, []
 
     def check(self, item):
@@ -74,8 +84,11 @@ class Inspector:
         else:
             rid = f"qc_{self.job_id}_s{int(item['n']):02d}"
             try:
+                kw = {"timeout_s": self.timeout_s, "real": bool(item.get("real"))}
+                if self.stop is not None:
+                    kw["stop"] = self.stop
                 v, why, secs = self.ask(rid, item["clip"], item.get("prompt", ""), item.get("narration", ""),
-                                        item.get("avoid", ""), item.get("people", ()), timeout_s=self.timeout_s)
+                                        item.get("avoid", ""), item.get("people", ()), **kw)
             except Exception as e:   # the ask never raises, but a check must never stop a job
                 v, why, secs = None, f"{type(e).__name__}: {str(e)[:120]}", 0.0
             rec.update(verdict=v, reason=str(why)[:300], secs=secs)
@@ -132,12 +145,61 @@ def summary(records):
     return f"{len(records)} clip(s): {k['PASS']} PASS, {k['REJECT']} REJECT, {k[None]} no verdict"
 
 
+class StopFile:
+    """is_set() once <dir>/STOP exists (another process asks this run to stop)."""
+
+    def __init__(self, d):
+        self.f = Path(d) / "STOP"
+
+    def is_set(self):
+        return self.f.is_file()
+
+    def set(self, why=""):
+        self.f.write_text(str(why), encoding="utf-8")
+
+
+def factory_job():
+    """The factory job running now -> (id, None), or (None, None) when it cannot be read."""
+    try:
+        import urllib.request
+        with urllib.request.urlopen(FACTORY + "/queue", timeout=5) as r:
+            q = json.loads(r.read().decode("utf-8"))
+        run = q.get("running")
+        return (run.get("id") if isinstance(run, dict) else run), q
+    except Exception:
+        return None, None
+
+
+def job_ended_badly(job_id):
+    """True when the factory says this job was cancelled or failed (so its checks stop with it)."""
+    if not job_id:
+        return False
+    _, q = factory_job()
+    st = next((j.get("status") for j in (q or {}).get("jobs") or [] if j.get("id") == job_id), None)
+    return st in ("cancelled", "failed")
+
+
+def stop_running(t, why="a newer run started", log=print):
+    """Ask the background run started earlier (if any) to stop: checks never pile up when Koda is slow."""
+    rf = Path(t) / "video_qc" / "running.json"
+    try:
+        old = json.loads(rf.read_text(encoding="utf-8"))
+        d = Path(old["dir"])
+        if d.is_dir() and not (d / "DONE").is_file():
+            StopFile(d).set(why)
+            log(f"video QC: the earlier background run ({old.get('job')}) is asked to stop - {why}")
+    except (OSError, ValueError, KeyError):
+        pass
+
+
 def start_shadow(t, job_id, items, timeout_s=180, log=print):
     """Copy the clips (the workspace is reused by the next job) and check them in a hidden process of their own, so
-    the job goes on at once. -> the job file, or None when there is nothing to check."""
+    the job goes on at once. -> the job file, or None when there is nothing to check. Any earlier background run is
+    stopped first; this one stops by itself when its factory job is cancelled or fails, or at its deadline."""
     if not items:
         return None
     t = Path(t)
+    stop_running(t, log=log)
     d = t / "video_qc" / job_id
     d.mkdir(parents=True, exist_ok=True)
     keep = []
@@ -151,29 +213,41 @@ def start_shadow(t, job_id, items, timeout_s=180, log=print):
         keep.append(dict(x, clip=str(dst)))
     lf = t / "ladder.json"
     job = {"t": str(t), "job": job_id, "timeout_s": int(timeout_s), "items": keep,
-           "ladder_mtime": lf.stat().st_mtime if lf.is_file() else None}
+           "ladder_mtime": lf.stat().st_mtime if lf.is_file() else None, "factory_job": factory_job()[0],
+           "deadline": time.time() + len(keep) * (int(timeout_s) + 30) + 300}
     jf = d / "job.json"
     jf.write_text(json.dumps(job, indent=1), encoding="utf-8")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) \
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     with open(d / "qc.log", "a", encoding="utf-8") as out:
-        subprocess.Popen([sys.executable, str(HERE / "video_qc.py"), "run", str(jf)], cwd=str(HERE), stdout=out,
-                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+        pr = subprocess.Popen([sys.executable, str(HERE / "video_qc.py"), "run", str(jf)], cwd=str(HERE), stdout=out,
+                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    (t / "video_qc" / "running.json").write_text(json.dumps({"job": job_id, "dir": str(d), "pid": pr.pid}),
+                                                 encoding="utf-8")
     log(f"video QC (shadow): {len(keep)} clip(s) sent to Koda one at a time, in the background - the job does not wait "
         f"(verdicts: video_qc.json)")
     return jf
 
 
-def run_job(jf, ask=None, log=print):
-    job = json.loads(Path(jf).read_text(encoding="utf-8"))
-    insp = Inspector(job["job"], "shadow", job.get("timeout_s", 180), ask=ask, log=log)
+def run_job(jf, ask=None, log=print, ended=job_ended_badly):
+    jf = Path(jf)
+    job = json.loads(jf.read_text(encoding="utf-8"))
+    stop = StopFile(jf.parent)
+    insp = Inspector(job["job"], "shadow", job.get("timeout_s", 180), ask=ask, log=log, stop=stop)
     for x in job["items"]:
+        why = ("asked to stop: " + stop.f.read_text(encoding="utf-8")[:100] if stop.is_set()
+               else "past its deadline" if time.time() > job.get("deadline", float("inf"))
+               else "its factory job was cancelled or failed" if ended(job.get("factory_job")) else "")
+        if why:
+            log(f"video QC (shadow): stopped before scene {x['n']:02d} - {why}")
+            break
         rec = insp.check(x)
         save(job["t"], [rec], job.get("ladder_mtime"))
         if job.get("ladder_mtime") is not None:   # our own write moved it: follow it, not a later job's
             lf = Path(job["t"]) / "ladder.json"
             job["ladder_mtime"] = lf.stat().st_mtime if lf.is_file() else None
     log(f"video QC (shadow) done: {summary(insp.records)}")
+    (jf.parent / "DONE").write_text(summary(insp.records), encoding="utf-8")
     return insp.records
 
 

@@ -209,16 +209,24 @@ QC_KIND = "video_qc"
 VERDICT = re.compile(r"\b(PASS|REJECT)\b")
 
 
-def qc_request(rid, clip, prompt, narration="", avoid="", people=()):
-    """The request entry for one clip (no I/O)."""
+def qc_request(rid, clip, prompt, narration="", avoid="", people=(), real=False):
+    """The request entry for one clip (no I/O). real: licensed real footage (stock, archive, a person's photo, the
+    owner's own clip) - the people the beat names may appear in it. An AI-made clip (Flow, ImageBot, Grok, Cloudflare,
+    STAGE ...) may show NO recognisable real person, the named ones included (Grok Bot's ruling, 2026-12-16: an AI
+    face standing in for a real named person is what the owner's people rule forbids)."""
     who = ", ".join(str(x) for x in people if str(x).strip())
+    if real:
+        rule = "(4) a real, known person is recognisably shown" + (f" other than {who} (named in the beat)" if who else "")
+    else:
+        rule = ("(4) this clip is AI-made, so ANY recognisable real, known person is a REJECT"
+                + (f", {who} included (an AI likeness of a named person is not allowed)" if who else "")
+                + " - a described, unnamed look-alike type is fine")
     ask = ("VIDEO CHECK. Open the clip at clip_path, show it to ChatGPT with the beat prompt below, and ask it to judge "
            "the clip against the prompt. Answer PASS or REJECT with a one-line reason. REJECT when: (1) the prompt's "
            "main subject is not visible; (2) anything on the avoid list is visible; (3) the clip contradicts the prompt; "
-           "(4) a real, known person is recognisably shown" + (f" other than {who} (named in the beat)" if who else "")
-           + ". A clip that is related but not exact is a PASS. Write the stock-result/1 JSON with status 'delivered', "
-           "'verdict': 'PASS' or 'REJECT', and 'reason'. Do not edit, move or delete the clip.")
-    return {"request_id": rid, "kind": QC_KIND, "ask": ask, "clip_path": str(clip),
+           + rule + ". A clip that is related but not exact is a PASS. Write the stock-result/1 JSON with status "
+           "'delivered', 'verdict': 'PASS' or 'REJECT', and 'reason'. Do not edit, move or delete the clip.")
+    return {"request_id": rid, "kind": QC_KIND, "ask": ask, "clip_path": str(clip), "clip_kind": "real" if real else "ai",
             "prompt": " ".join(str(prompt or "").split())[:900], "narration": " ".join(str(narration or "").split())[:600],
             "avoid": " ".join(str(avoid or "").split())[:300], "people_named": who[:200],
             "deliver": "the stock-result/1 JSON only (verdict + reason)", "target_path": str(clip)}
@@ -238,7 +246,7 @@ def qc_verdict(res):
     return (v or None), (why if v else f"no verdict in the answer ({why[:120]})")
 
 
-def qc_ask(rid, clip, prompt, narration="", avoid="", people=(), timeout_s=180, every=15, stop=None):
+def qc_ask(rid, clip, prompt, narration="", avoid="", people=(), timeout_s=180, every=15, stop=None, real=False):
     """Ask Koda to check ONE clip and wait for her verdict -> (verdict | None, reason, secs). None = no verdict
     (not sent, timeout, error); the caller keeps the clip. Never raises."""
     t0 = time.time()
@@ -250,7 +258,7 @@ def qc_ask(rid, clip, prompt, narration="", avoid="", people=(), timeout_s=180, 
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"schema": BATCH, "batch_id": rid, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                    "job_id": rid.rsplit("_s", 1)[0],
-                                   "requests": [qc_request(rid, clip, prompt, narration, avoid, people)]}, indent=1),
+                                   "requests": [qc_request(rid, clip, prompt, narration, avoid, people, real)]}, indent=1),
                        encoding="utf-8")
         _git("add", f"stock_requests/{out.name}")
         _git("commit", "-m", f"video check {rid}")

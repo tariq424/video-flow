@@ -176,3 +176,63 @@ def test_busy_lock_is_not_a_miss(tmp_path, monkeypatch):
     assert vl.imagebot_make(sc, tmp_path / "c.jpg") is False and vl.IMAGEBOT_BUSY[0] and vl._IMAGEBOT_MISSES[0] == 1
     src = Path(tv.__file__).read_text(encoding="utf-8")
     assert src.count("if vl.IMAGEBOT_BUSY[0]") == 2   # both ImageBot paths give the count back
+
+
+# ---- Grok Bot's rulings, 2026-12-16 ---------------------------------------------------------------------------------
+def test_real_footage_may_show_the_named_person_but_an_ai_clip_may_not():
+    real = kx.qc_request("r", "c.mp4", "p", people=["Sam Altman"], real=True)
+    ai = kx.qc_request("a", "c.mp4", "p", people=["Sam Altman"], real=False)
+    assert real["clip_kind"] == "real" and "other than Sam Altman" in real["ask"]
+    assert ai["clip_kind"] == "ai" and "Sam Altman included" in ai["ask"] and "other than" not in ai["ask"]
+    assert "ANY recognisable real, known person is a REJECT" in kx.qc_request("b", "c.mp4", "p")["ask"]
+
+
+def test_clip_kind_comes_from_its_source(tmp_path):
+    for a in ("scene_01.mp4", "scene_02.mp4", "scene_03.mp4"):
+        (tmp_path / a).write_bytes(b"x")
+    rows = [{"n": k, "asset": f"scene_0{k}.mp4"} for k in (1, 2, 3)]
+    meta = {"scene_01.mp4": {"source": "stock"}, "scene_02.mp4": {"source": "flow"}, "scene_03.mp4": {"source": "stage"}}
+    got = {x["n"]: x["real"] for x in vqc.targets(rows, meta, tmp_path, lambda n: ("", []))}
+    assert got == {1: True, 2: False, 3: False}
+    seen = []
+    vqc.Inspector("J", ask=lambda rid, *a, **k: seen.append(k["real"]) or ("PASS", "", 1), log=lambda m: None).check(
+        {"n": 1, "clip": "c", "real": True})
+    assert seen == [True]
+
+
+def _job(tmp_path, n_items=3, **extra):
+    jf = tmp_path / "job.json"
+    jf.write_text(json.dumps(dict({"t": str(tmp_path), "job": "J", "timeout_s": 5, "ladder_mtime": None,
+                                   "items": [{"n": k, "clip": "c", "prompt": "p"} for k in range(1, n_items + 1)]}, **extra)))
+    return jf
+
+
+def test_background_run_stops_when_asked_past_its_deadline_or_when_its_job_was_cancelled(tmp_path):
+    asked = []
+
+    def ask(rid, *a, **k):
+        asked.append(rid)
+        if len(asked) == 1:
+            vqc.StopFile(tmp_path).set("a newer run started")
+        return "PASS", "", 1
+
+    assert len(vqc.run_job(_job(tmp_path), ask=ask, log=lambda m: None, ended=lambda j: False)) == 1
+    (tmp_path / "STOP").unlink()
+    assert vqc.run_job(_job(tmp_path, deadline=time.time() - 1), ask=ask, log=lambda m: None, ended=lambda j: False) == []
+    assert vqc.run_job(_job(tmp_path, factory_job="F1"), ask=ask, log=lambda m: None, ended=lambda j: j == "F1") == []
+    assert len(vqc.run_job(_job(tmp_path), ask=lambda *a, **k: ("PASS", "", 1), log=lambda m: None,
+                           ended=lambda j: False)) == 3 and (tmp_path / "DONE").is_file()
+
+
+def test_a_new_background_run_stops_the_old_one(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(vqc.subprocess, "Popen", lambda *a, **k: started.append(a) or type("P", (), {"pid": 1})())
+    monkeypatch.setattr(vqc, "factory_job", lambda: ("F1", None))
+    clip = tmp_path / "scene_02.mp4"
+    clip.write_bytes(b"x")
+    item = [{"n": 2, "clip": str(clip), "prompt": "p"}]
+    j1 = vqc.start_shadow(tmp_path, "A", item, log=lambda m: None)
+    j2 = vqc.start_shadow(tmp_path, "B", item, log=lambda m: None)
+    assert (j1.parent / "STOP").is_file() and not (j2.parent / "STOP").exists() and len(started) == 2
+    job = json.loads(j2.read_text())
+    assert job["factory_job"] == "F1" and job["deadline"] > time.time() and job["items"][0]["clip"].endswith("scene_02.mp4")
