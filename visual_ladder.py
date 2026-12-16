@@ -1101,7 +1101,7 @@ def grok_make(scene, out_jpg):
 
 # ------------------------------------------------------------------ rung 3d: ImageBot (Grok Bot desktop app)
 # owner, 2026-12-15: after grok. ImageBot is a bot in the Grok Bot desktop app: it makes the picture with Grok Imagine and
-# attaches it to its reply; tools/imagebot_request.mjs runs the grok-bridge's shared CLI, which saves the attachment to
+# attaches it to its reply; tools/imagebot_request.mjs (this repo's own copy, with tools/grok.mjs) saves the attachment to
 # F:\ImageBot\<run-id>\ (fully unattended since 2026-12-15: no "Allow once" copy to the PC). Beats never wait: a hard
 # timeout, and anything short of a saved picture is a normal climb to the next rung. Two timeouts in a row (or Grok Bot
 # not on its debug port) turn the rung off for the rest of the run, so it cannot cost every shot three minutes.
