@@ -25,3 +25,10 @@ def test_a_bright_ending_is_taken_as_is_and_an_all_black_clip_still_gives_a_fram
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:size=320x180:rate=10:duration=3",
                     "-pix_fmt", "yuv420p", str(tmp_path / "k.mp4")], check=True)
     assert fg._last_frame(tmp_path / "k.mp4", tmp_path / "k.jpg") and fg._all_black(tmp_path / "k.jpg")
+
+
+def test_dark_night_shots_are_never_black():
+    import glob
+    dark = [r"F:/videos/google-flow-videos/renders/20261215_030042/stills/scene_%02d.jpg" % n for n in (21, 25, 36, 39, 73)]
+    have = [f for f in dark if Path(f).is_file()]
+    assert all(not fg._all_black(f) for f in have)
