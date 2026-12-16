@@ -433,6 +433,28 @@ def _pick(page, selectors):
     return page.locator(selectors[0]).first      # fall through: step-fail path reports it
 
 
+def new_project_button(page):
+    """Flow's 'New project' button, or None. Since Flow's redesign (seen 2026-12-15) the home page has a prompt box,
+    an Upload 'add' button and quick actions but NO New project button: it lives in the Projects view now. So when
+    it is not on the page, open Projects and look there. (Never fall back to a bare 'add' button - that is Upload.)"""
+    sels = ["button:has-text('New project')", ":text('New project')"]
+    for attempt in range(2):
+        for sel in sels:
+            if _visible(page, sel, 1500):
+                return page.locator(sel).first
+        if attempt == 0:
+            nav = page.locator("button:has-text('Projects'), a:has-text('Projects')").first
+            try:
+                if not nav.count():
+                    return None
+                nav.click(timeout=8000)
+                page.wait_for_timeout(5000)
+                log("opened Flow's Projects view (the home page has no New project button)")
+            except Exception:
+                return None
+    return None
+
+
 def _prompt_text(desc, extra):
     """desc + only the words of `extra` it doesn't already have."""
     low = desc.lower()
@@ -545,9 +567,9 @@ def send_prompt(page, text):
     """New project -> the composer inside its frame -> type -> send (Enter, then
     the send arrow retried 12x). -> the composer's frame. Raises Blocker."""
     close_news(page)
-    newproj = _pick(page, ["button:has-text('New project')", ":text('New project')", "button:has-text('add')"])
+    newproj = new_project_button(page)
     try:
-        newproj.first.click(timeout=10000)
+        newproj.click(timeout=10000)
         log("clicked New project (the landing page has no composer)")
     except Exception:
         raise Blocker("'New project' button not found/clickable")
@@ -1021,9 +1043,9 @@ def agent_batch_generate(ctx, page, scenes, poll_s=2700):
         goto(page, PROJECT_URL)
         log(f"using the pinned project: {PROJECT_URL}")
     else:
-        newproj = _pick(page, ["button:has-text('New project')", ":text('New project')", "button:has-text('add')"])
+        newproj = new_project_button(page)
         try:
-            newproj.first.click(timeout=10000)
+            newproj.click(timeout=10000)
             log("clicked New project for the batch")
         except Exception:
             raise Blocker("'New project' button not found/clickable")
