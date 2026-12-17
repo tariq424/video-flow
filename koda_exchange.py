@@ -166,7 +166,7 @@ def send(video_id, needs, target_dir):
         if p.returncode != 0:
             _git("pull", "--rebase", "--autostash")
             p = _git("push")
-        log(f"Koda: asked for {len(reqs)} stock clip(s) in {len(files)} batch(es)"
+        log(f"Koda: {len(reqs)} picture ask(s) in {len(files)} batch(es)"
             + ("" if p.returncode == 0 else f" - push failed ({(p.stderr or '')[:100]}); Koda will not see them"))
         if p.returncode != 0:
             switch_off("picture", "the ask could not be pushed")
@@ -307,6 +307,43 @@ def collect(batch, wait_s=480, every=30, got=None, stop=None):
         else:
             switch_off("picture", f"all {len(done)} answer(s) were errors")
     return got
+
+
+def cancel(rids, why=""):
+    """Grok Bot's #53 review: tell Koda to skip requests we no longer need (the beat locked, or the job ended) - one
+    stock_requests/cancel_<request_id>.json each, in one commit. A cancel only means "skip it if you have not started";
+    an answer that comes anyway is ignored. Requests already answered or cancelled are left alone. -> how many were
+    cancelled. Never raises."""
+    try:
+        if not available():
+            return 0
+        rids = [r for r in dict.fromkeys(rids or []) if r]
+        if not rids:
+            return 0
+        _git("pull", "--rebase", "--autostash")
+        d = REPO / "stock_requests"
+        d.mkdir(parents=True, exist_ok=True)
+        new = []
+        for rid in rids:
+            f = d / f"cancel_{rid}.json"
+            if f.is_file() or (REPO / "stock_results" / f"{rid}.json").is_file():
+                continue
+            f.write_text(json.dumps({"schema": "stock-cancel/1", "request_id": rid, "why": str(why)[:120],
+                                     "at": time.strftime("%Y-%m-%dT%H:%M:%S")}), encoding="utf-8")
+            _git("add", f"stock_requests/{f.name}")
+            new.append(rid)
+        if not new:
+            return 0
+        _git("commit", "-m", f"cancel {len(new)} request(s): {str(why)[:60]}")
+        p = _git("push")
+        if p.returncode != 0:
+            _git("pull", "--rebase", "--autostash")
+            p = _git("push")
+        log(f"Koda: {len(new)} request(s) cancelled ({why})" + ("" if p.returncode == 0 else " - push failed"))
+        return len(new)
+    except Exception as e:
+        log(f"Koda: cancel not sent ({type(e).__name__}: {str(e)[:100]})")
+        return 0
 
 
 # --- video inspector (owner via Grok Bot, 2026-12-16: "Koda checks clips with ChatGPT") --------------------------------

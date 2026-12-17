@@ -379,8 +379,9 @@ def start_shadow(t, job_id, items, timeout_s=180, log=print):
                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
     (t / "video_qc" / "running.json").write_text(json.dumps({"job": job_id, "dir": str(d), "pid": pr.pid}),
                                                  encoding="utf-8")
-    log(f"video QC (shadow): {len(keep)} clip(s) sent to Koda one at a time, in the background - the job does not wait "
-        f"(verdicts: video_qc.json)")
+    checked = sum(1 for x in keep if x.get("check") is not False)
+    log(f"video QC (shadow): {checked} clip(s) checked by Koda (batches of up to 4), {len(keep) - checked} skipped - "
+        f"in the background, the job does not wait (verdicts: video_qc.json)")
     return jf
 
 
