@@ -64,14 +64,16 @@ def _later(kind, scene, rest, d, start):
 
 
 READY_ONLY = [False]   # speed spec item 4, pass 1: judge only what is already on disk - no search, no download
+PASS1_TOP = [None]     # while the GPU is held: pass 1 judges only the best N ranked candidates (the rest in pass 2)
 
 
 def _batches(kind, scene, first, getter):
     """The downloaded candidates, then - only if none of them was taken - the rest, downloaded now (never in pass 1:
     the rest waits for pass 2)."""
-    yield first or []
     if READY_ONLY[0]:
+        yield (first or [])[:PASS1_TOP[0]] if PASS1_TOP[0] else (first or [])
         return
+    yield first or []
     m = MORE.pop((kind, _skey(scene)), None)
     if m:
         rest = [c for c in m[0] if not taken(c[1] if kind == "person" else c)]

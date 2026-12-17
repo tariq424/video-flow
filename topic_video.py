@@ -638,6 +638,7 @@ KODA_GRACE_S = 90   # after the AI rungs and Flow: how long Koda's late answers 
 #         then the last nets; the lit card is the floor. A beat spends at most BEAT_BUDGET_S of its OWN time in passes
 #         1-3 (batch time is shared and not counted), then goes to pass 4.
 BEAT_BUDGET_S = 90
+PASS1_TOP_BUSY = 3
 AI_STEPS = ("cloudflare", "bing", "grok", "imagebot", "stage")
 PASS4_STEPS = ("bing", "grok", "imagebot", "stage")
 PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0, "cloudflare": 30.0}   # no record yet
@@ -1860,6 +1861,8 @@ def cmd_visuals(target):
     TIMING.update(rec=rec, ladder=None, passes={}, koda_rid={})
     for name, label, hit in TIMED:
         rec.wrap(vl, name, label, hit)
+    import interlock
+    interlock.ON_WAIT.append(rec.add_wait)
     me = sys.modules[__name__]
     for name, label in (("_stage", "stage"), ("run_flow", "flow"), ("reuse_last_project", "flow reuse")):
         rec.wrap(me, name, label, bool)
@@ -1867,6 +1870,8 @@ def cmd_visuals(target):
         _visuals(target)
     finally:
         rec.unwrap()
+        if rec.add_wait in interlock.ON_WAIT:
+            interlock.ON_WAIT.remove(rec.add_wait)
         if TIMING.get("koda_rid"):   # the job ended or failed: every request still open is cancelled (Grok's #53 review)
             try:
                 import koda_exchange as _k2
@@ -1988,6 +1993,11 @@ def _visuals(target):
     if busy:
         log(f"GPU busy: {interlock.describe(busy)} - the work that needs no GPU goes on; the picture checks run when it is free")
     ahead = _ahead(t, p, empty, used, daily, acct, bool(busy), koda_asked=bool(early_b))
+    # Grok Bot, trial 2: while someone else holds the GPU, pass 1 judges only each beat's best PASS1_TOP_BUSY candidates
+    # (the ranking made with no GPU); the rest wait for pass 2 - an order to judge in, never a pass
+    vl.PASS1_TOP[0] = PASS1_TOP_BUSY if busy else None
+    if busy:
+        log(f"pass 1: the GPU is held - each beat's best {PASS1_TOP_BUSY} candidate(s) are judged first, the rest in pass 2")
     new_gpu = lambda: vl.vision_session("picture checks") if not p.get("legal") else contextlib.nullcontext()
     gpu = new_gpu()
     gpu.__enter__()
@@ -2109,13 +2119,13 @@ def _visuals(target):
                 log(f"[{n:02d}] recurring character/place -> Flow")
                 flow_n.append(n)
                 continue
-            t_beat = time.time()
+            t_beat, w0 = time.time(), interlock.WAITED[0]
             vl.READY_ONLY[0] = True
             try:
                 r = real_rungs(s, n, sc, real, True)
             finally:
-                vl.READY_ONLY[0] = False
-                spent[n] = spent.get(n, 0.0) + time.time() - t_beat
+                vl.READY_ONLY[0] = False   # the beat's OWN time: a wait for someone else's GPU is not counted
+                spent[n] = spent.get(n, 0.0) + time.time() - t_beat - (interlock.WAITED[0] - w0)
             if r == "open":
                 open1.append((n, sc, real))
         rows_now = _rows(t)[1]
@@ -2131,11 +2141,11 @@ def _visuals(target):
                 continue
             s = next(r for r in _rows(t)[1] if r["n"] == n)
             vl.TRACE = ladder[n]["tried"]
-            t_beat = time.time()
+            t_beat, w0 = time.time(), interlock.WAITED[0]
             try:
                 r = real_rungs(s, n, sc, real, False)
             finally:
-                spent[n] = spent.get(n, 0.0) + time.time() - t_beat
+                spent[n] = spent.get(n, 0.0) + time.time() - t_beat - (interlock.WAITED[0] - w0)
             if r == "open":
                 pending.append((n, sc, real))   # no real picture yet: Koda is asked, then FLUX, pass 3, pass 4
     finally:
@@ -2434,11 +2444,12 @@ def _visuals(target):
         only = {n for n, _, _ in koda["asked"] if n in rows_now and n not in koda["done"]
                 and (meta.get(rows_now[n]["asset"]) or {}).get("source") not in real}
         why = koda_wait(koda["ths"], koda["got"], only, KODA_GRACE_S, koda["stop"])
-        if why == "none":
-            log("Koda: no AI-made picture to upgrade - not waiting")
         for th in koda["ths"]:
             th.join(5 if why == "none" else 30)
         koda_cancel(None, "the job no longer waits")
+        if why == "none":
+            log("Koda: no AI-made picture to upgrade - not waiting")
+            return
         got = {k: v for k, v in dict(koda["got"]).items() if k not in koda["done"] and k in only}
         if not got:
             log("Koda: no new answer for an AI-made picture in time - the pictures stand")
