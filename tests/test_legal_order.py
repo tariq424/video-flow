@@ -14,4 +14,6 @@ def test_legal_mode_tries_archives_before_stock():
     legal_photo = src.index("if p.get(\"legal\"):   # owner 2026-12-07 eve")
     stock = src.index("vl.stock_video(")
     later_photo = src.index("None if photo_tried else vl.real_photo(")
-    assert take < legal_photo < stock < later_photo   # legal: archive item -> CC/PD photo -> stock; off: stock -> photo
+    # the four-pass walk (spec item 4): the free real-picture rungs live in real_rungs(), which runs after lm.take
+    assert legal_photo < stock < later_photo   # legal: archive item -> CC/PD photo -> stock; off: stock -> photo
+    assert take < src.index("r = real_rungs(s, n, sc, real, True)")

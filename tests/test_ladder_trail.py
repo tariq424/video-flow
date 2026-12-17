@@ -18,7 +18,7 @@ def test_rungs_that_are_off_are_written_into_the_trail():
 
 
 def test_imagebot_cap_is_per_video_not_per_batch():
-    assert "ib_used = [0]" in SRC and SRC.index("ib_used = [0]") < SRC.index("def ai_batch(items):")
+    assert "ib_used = [0]" in SRC and SRC.index("ib_used = [0]") < SRC.index("def ai_batch(items")
     assert "imagebot_turns(" in SRC and "ib_used[0] += 1" in SRC
     assert "this video's cap of" in SRC
 
