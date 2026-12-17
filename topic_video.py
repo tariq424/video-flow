@@ -640,14 +640,21 @@ KODA_GRACE_S = 90   # after the AI rungs and Flow: how long Koda's late answers 
 BEAT_BUDGET_S = 90
 AI_STEPS = ("cloudflare", "bing", "grok", "imagebot", "stage")
 PASS4_STEPS = ("bing", "grok", "imagebot", "stage")
-PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0}   # only when there is no history
-PASS4_RUNGS = {"bing": ("bing",), "grok": ("grok",), "imagebot": ("imagebot", "imagebot batch"), "stage": ("stage", "stylized")}
+PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0, "cloudflare": 20.0}   # no history
+PASS4_RUNGS = {"bing": ("bing",), "grok": ("grok",), "imagebot": ("imagebot", "imagebot batch"), "stage": ("stage", "stylized"),
+               "cloudflare": ("cloudflare",)}
+STEP_MIN_S, STEP_MAX_S = 60, 600   # Grok Bot's #52 review: a step's deadline = open beats x its median x 1.5, in these
+
+
+def step_deadline(step, n_open, med):
+    """A step's hard deadline in seconds, scaled to its work."""
+    return max(STEP_MIN_S, min(STEP_MAX_S, n_open * float(med.get(step, PASS4_DEFAULT_S.get(step, 60.0))) * 1.5))
 
 
 def pass4_order(t, calls=(), keep=10, job=None):
     """Pass 4's steps quickest first: each step's median seconds per call across the last `keep` jobs' timing_history,
     updated with this job's own calls; a step with no record takes its default. -> (order, {step: seconds})."""
-    secs = {k: [] for k in PASS4_STEPS}
+    secs = {k: [] for k in PASS4_RUNGS}
     files = sorted((Path(t) / "timing_history").glob("*.json"), key=lambda f: f.stat().st_mtime)
     hist = []
     for f in [f for f in files if f.stem != job][-keep:]:
@@ -669,7 +676,8 @@ def run_steps(steps, left, do_step, step_s, now=time.time):
     for step in steps:
         if not left:
             break
-        left = do_step(step, list(left), now() + step_s)
+        secs = step_s(step, len(left)) if callable(step_s) else step_s
+        left = do_step(step, list(left), now() + secs)
     return left
 
 
@@ -677,6 +685,48 @@ def pass3_arrivals(got, pending, done=()):
     """Pass 3: the deliveries that arrived (so far - nothing waits) for beats still open and not judged yet."""
     open_n = {x[0] for x in pending}
     return {n: v for n, v in dict(got).items() if n in open_n and n not in set(done)}
+
+
+KODA_EARLY = "koda_early.json"
+
+
+def _shot_pair(p, s):
+    i = s["n"] - 1
+    sc = dict(p["scenes"][i]) if i < len(p["scenes"]) else {}
+    sc.update(narration=s["narration"], visual=s["prompt"])
+    return sc, (dict(sc, visual=sc["shot"]) if sc.get("shot") else sc)
+
+
+def koda_plan_asks(t, p, rows, job=None):
+    """Grok Bot's #52 review: Koda is asked at the PLAN step, before pass 1, for every picture beat (not explainers,
+    not recurring characters for Flow), so passes 1 and 2 give her time to deliver for pass 3. -> the batch or None."""
+    t = Path(t)
+    (t / KODA_EARLY).unlink(missing_ok=True)   # never a batch from an earlier job
+    if p.get("legal") or int(cfg(t).get("koda_wait_min", 8)) <= 0:
+        return None
+    import koda_exchange as kx
+    needs = []
+    for s in rows:
+        if s["mode"] == "explainer" or _refs_of(p, s["n"] - 1):
+            continue
+        _, real = _shot_pair(p, s)
+        needs.append({"n": s["n"], "query": (real.get("photo") if real.get("people") else "") or (vl.queries_of(real) or [""])[0],
+                      "shot": real.get("visual", ""), "person": (real.get("people") or [""])[0]})
+    b = kx.send(time.strftime("%Y%m%d_%H%M%S"), needs, t / "topic_tmp" / "koda") if needs else None
+    if b:
+        b["job"] = job
+        (t / KODA_EARLY).write_text(json.dumps(b, indent=1), encoding="utf-8")
+        log(f"Koda: asked at the plan step for {len(b['requests'])} beat(s) - answers are picked up in pass 3")
+    return b
+
+
+def koda_early(t, job):
+    """The plan step's Koda batch for THIS job, or None."""
+    try:
+        b = json.loads((Path(t) / KODA_EARLY).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return b if b.get("job") == job and b.get("requests") else None
 
 
 def mark_passes(rows, have, passes, k, ladder, why=lambda n: ""):
@@ -968,6 +1018,10 @@ def cmd_plan(topic_file, minutes, target, allow_video=True, explainer="off", leg
         lm.gather(t, p, rows)
     elif (t / "legal_qc.md").is_file():   # an ordinary script: no legal QC from an earlier video rides along with its render
         (t / "legal_qc.md").unlink()
+    try:
+        koda_plan_asks(t, p, rows, jt.load(t).get("job"))
+    except Exception as e:   # Koda never stops a plan
+        log(f"Koda: plan-step asks not sent ({type(e).__name__}: {str(e)[:100]})")
     log("__PLAN_DONE__")
 
 
@@ -1656,7 +1710,7 @@ def _early_tts(t):
     return th
 
 
-def _ahead(t, p, empty, used, daily, acct, busy):
+def _ahead(t, p, empty, used, daily, acct, busy, koda_asked=False):
     """Owner 2026-12-14: never stand in a queue when other work can go on. `empty` = (n, sc, real) of the shots whose
     search found NO candidate at all - they will surely need Koda or the AI rungs, so those start now, while the
     pictures of the other shots are checked (or while the GPU is someone else's):
@@ -1667,7 +1721,7 @@ def _ahead(t, p, empty, used, daily, acct, busy):
     if not empty:
         return out
     c = cfg(t)
-    koda_on = not p.get("legal") and int(c.get("koda_wait_min", 8)) > 0
+    koda_on = not p.get("legal") and int(c.get("koda_wait_min", 8)) > 0 and not koda_asked   # asked at the plan step
     people = [x for x in empty if x[2].get("people") and not (x[1].get("mode") == "video" and used < daily)]
     if koda_on and people:
         import koda_exchange as kx
@@ -1827,6 +1881,25 @@ def _visuals(target):
         sc.update(narration=s["narration"], visual=s["prompt"])
         return sc, (dict(sc, visual=sc["shot"]) if sc.get("shot") else sc)   # stock and real photos: the shot as written
 
+    # Grok Bot's #52 review: Koda was asked at the plan step; her answers are collected from now on (pass 3 takes them)
+    koda = {"got": {}, "stop": threading.Event(), "ths": [], "asked": [], "done": set()}
+
+    def koda_collect(batch, t_sent):
+        import koda_exchange as kx
+        th = threading.Thread(target=kx.collect, name="koda-collect", daemon=True,
+                              args=(batch, max(60, int(int(cfg(t).get("koda_wait_min", 8)) * 60 - (time.time() - t_sent)))),
+                              kwargs={"got": koda["got"], "stop": koda["stop"]})
+        th.start()
+        koda["ths"].append(th)
+        have_n = {x[0] for x in koda["asked"]}
+        by_n = {r["n"]: r for r in rows}
+        koda["asked"] += [(int(k), *shot_of(by_n[int(k)])) for k in batch["requests"] if int(k) in by_n and int(k) not in have_n]
+
+    early_b = None if p.get("legal") else koda_early(t, jt.load(t).get("job"))
+    if early_b:
+        koda_collect(early_b, early_b.get("at", time.time()))
+        log(f"Koda: {len(early_b['requests'])} plan-step ask(s) out since {time.time() - early_b.get('at', time.time()):.0f} s - collecting")
+
     # owner, 2026-12-13: "collect all the assets which did not require GPU first". Every shot that will search is
     # searched, ranked and downloaded now (stock previews, CC photos, named people's photos) - in parallel, no GPU -
     # and only then are they all looked at, in one GPU session with the vision model kept loaded.
@@ -1849,7 +1922,7 @@ def _visuals(target):
     busy = None if p.get("legal") else interlock.gpu_busy()
     if busy:
         log(f"GPU busy: {interlock.describe(busy)} - the work that needs no GPU goes on; the picture checks run when it is free")
-    ahead = _ahead(t, p, empty, used, daily, acct, bool(busy))
+    ahead = _ahead(t, p, empty, used, daily, acct, bool(busy), koda_asked=bool(early_b))
     new_gpu = lambda: vl.vision_session("picture checks") if not p.get("legal") else contextlib.nullcontext()
     gpu = new_gpu()
     gpu.__enter__()
@@ -2008,7 +2081,7 @@ def _visuals(target):
 
     ib_used = [0]   # ImageBot pictures asked for in this video (imagebot_max)
 
-    def ai_batch(items, steps=AI_STEPS, to_flow=True):
+    def ai_batch(items, steps=AI_STEPS, to_flow=True, med=None):
         """The AI rungs for several scenes in the order `steps` (speed spec item 4: pass 2 runs Cloudflare alone, pass 4
         the rest in measured order), each step with a hard deadline; what is left goes to Flow (to_flow) -> what is left.
         Owner, 2026-12-13 ("collect all the assets which did not require GPU first"): every scene's picture is MADE
@@ -2082,7 +2155,9 @@ def _visuals(target):
                 for n, _, _ in left:
                     ladder[n]["tried"].append(f"{rung}: skipped - {why}")
 
-        step_s = int(cfg(t).get("pass4_step_s", 600))   # speed spec item 4: every batch has a hard deadline
+        if med is None:   # every batch has a hard deadline, scaled to its work (open beats x median x 1.5)
+            med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"))[1]
+        step_s = lambda step, n_open: step_deadline(step, n_open, med)   # noqa: E731
 
         def do_step(step, items, dl):
             nonlocal left
@@ -2211,13 +2286,12 @@ def _visuals(target):
     # search could fill - mostly footage of the named people, a few others - and the factory waits for its answers once.
     # 2026-12-13 ("speed up"): the scenes NOT sent to Koda go down the AI rungs WHILE Koda works, and only 2 scenes
     # without people are sent (its clips for those were rejected in every run so far).
-    koda = {}
     if pending and not p.get("legal") and int(cfg(t).get("koda_wait_min", 8)) > 0:
         import koda_exchange as kx
         people_n = [x for x in pending if x[2].get("people")]
         others = [x for x in pending if not x[2].get("people")]   # owner 2026-12-16: no limit on Koda's stock asks
         asked = people_n + others
-        early = ahead["koda"] or {"requests": {}, "at": time.time()}   # asked already, right after the search
+        early = early_b or ahead["koda"] or {"requests": {}, "at": time.time()}   # asked already (plan step / search)
         needs = [{"n": n, "query": (r.get("photo") if r.get("people") else "") or (vl.queries_of(r) or [""])[0],
                   "shot": r.get("visual", ""), "person": (r.get("people") or [""])[0]} for n, _, r in asked
                  if str(n) not in early["requests"]]
@@ -2226,29 +2300,23 @@ def _visuals(target):
         late = kx.send(vid, needs, t / "topic_tmp" / "koda") if needs else None
         pend_n = {n for n, _, _ in pending}
         slots = {r["n"] for r in _rows(t)[1]}   # speed spec item 6: only beats that still have a picture slot
-        reqs = {k: v for k, v in dict(early["requests"], **((late or {}).get("requests") or {})).items()
-                if int(k) in pend_n and int(k) in slots}
+        # the plan-step batch is already being collected: only what is new needs a collector of its own
+        new = {} if early_b else dict(early["requests"])
+        new.update((late or {}).get("requests") or {})
+        reqs = {k: v for k, v in new.items() if int(k) in pend_n and int(k) in slots}
         batch = {"video": (late or early).get("video", vid), "requests": reqs} if reqs else None
         if early["requests"] and not late:
             t_sent = early.get("at", t_sent)   # only the early batch: its own clock
         if batch:
             (t / "koda_batch.json").write_text(json.dumps(batch, indent=1), encoding="utf-8")
-            asked_n = {int(k) for k in batch["requests"]}
-            # owner 2026-12-14 ("for media don't pend if unsuccessful, try the next rung"): Koda is asked, but nothing
-            # waits for it - every shot goes down the AI rungs now, Koda's answers are collected beside Flow and the HD
-            # downloads, and a fitting Koda clip then REPLACES the AI picture of its shot
-            koda["got"], koda["stop"] = {}, threading.Event()
-            koda["asked"] = [x for x in pending if x[0] in asked_n]
-            koda["th"] = threading.Thread(target=kx.collect, name="koda-collect", daemon=True,
-                                          args=(batch, max(60, int(int(cfg(t).get("koda_wait_min", 8)) * 60 - (time.time() - t_sent)))),
-                                          kwargs={"got": koda["got"], "stop": koda["stop"]})
-            koda["th"].start()
-            log(f"Koda: asked for {len(asked_n)} shot(s) - not waiting; they get AI pictures now, and a fitting Koda clip replaces one later")
+            # owner 2026-12-14 ("for media don't pend if unsuccessful, try the next rung"): nothing waits for Koda -
+            # a fitting answer is taken in pass 3, or replaces an AI picture before assembly
+            koda_collect(batch, t_sent)
+            log(f"Koda: asked for {len(batch['requests'])} more shot(s) - not waiting")
 
     def koda_use(got, only=None):
         """Judge Koda's deliveries in `got` (only the beats in `only`, when given) and put a fitting one in place."""
         import koda_exchange as kx
-        koda.setdefault("done", set())
         with vl.vision_session("Koda clips"):
             for n, sc, real in koda["asked"]:
                 if n not in got or (only is not None and n not in only) or n in koda["done"]:
@@ -2282,20 +2350,28 @@ def _visuals(target):
                 meta[sv["asset"]]["via"] = "koda"
                 meta[sv["asset"]]["origin"] = "made" if kind == "made" else "found"
                 credits.append(kx.credit(res, kind))
-                log(f"[{n:02d}] Koda's {kind} " + ("locks the beat (pass 3)" if only is not None else "replaces the AI picture"))
+                log(f"[{n:02d}] Koda's {kind} " + ("locks the beat" if n not in passes else "replaces the AI picture"))
         fg._save_meta(t, meta)
 
     def koda_take():   # the Koda answers that came while the rest ran (a short grace, never the full wait)
-        if not koda.get("th"):
+        if not koda["ths"]:
             return
-        koda["th"].join(KODA_GRACE_S)
+        end = time.time() + KODA_GRACE_S
+        for th in koda["ths"]:
+            th.join(max(0.0, end - time.time()))
         koda["stop"].set()
-        koda["th"].join(30)
-        got = {k: v for k, v in dict(koda["got"]).items() if k not in koda.get("done", set())}
+        for th in koda["ths"]:
+            th.join(30)
+        # every beat was asked at the plan step: a late answer upgrades only an AI or last-net picture, never a real one
+        real = vqc.REAL_SOURCES | {"person photo"}
+        rows_now = {r["n"]: r for r in _rows(t)[1]}
+        only = {n for n, _, _ in koda["asked"] if n in rows_now
+                and (meta.get(rows_now[n]["asset"]) or {}).get("source") not in real}
+        got = {k: v for k, v in dict(koda["got"]).items() if k not in koda["done"] and k in only}
         if not got:
-            log("Koda: no new fitting answer in time - the pictures stand")
+            log("Koda: no new answer for an AI-made picture in time - the pictures stand")
             return
-        koda_use(got)
+        koda_use(got, only)
 
     # pass 2 ends with FLUX (Cloudflare), for every beat still open; nothing goes to Flow yet
     pending = ai_batch(pending, steps=("cloudflare",), to_flow=False)
@@ -2315,7 +2391,7 @@ def _visuals(target):
     order, med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"))
     if pending:
         log(f"pass 4: {len(pending)} beat(s); order by measured median: " + ", ".join(f"{k} {med[k]} s" for k in order))
-    ai_batch(pending, steps=order)
+    ai_batch(pending, steps=order, med=med)
     fg._save_meta(t, meta)
 
     made_video = 0

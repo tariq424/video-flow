@@ -39,7 +39,7 @@ def test_the_search_rungs_and_koda_use_the_cleaned_queries(monkeypatch, tmp_path
     vl.stock_prefetch({"queries": ["cinematic close-up", "otter floating river 8k"], "narration": "x"}, tmp_path)
     assert seen == ["otter floating river"]
     src = (Path(__file__).resolve().parents[1] / "topic_video.py").read_text(encoding="utf-8")
-    assert src.count('(vl.queries_of(real) or [""])[0]') == 1 and src.count('(vl.queries_of(r) or [""])[0]') == 1
+    assert src.count('(vl.queries_of(real) or [""])[0]') >= 1 and src.count('(vl.queries_of(r) or [""])[0]') == 1
     assert 'real["visual"][:80]' not in src and 'r["visual"][:80]' not in src
     import topic_video as tv
     assert tv._clean_queries(["hummingbird hovering feeder, cinematic", "moody"]) == ["hummingbird hovering feeder"]

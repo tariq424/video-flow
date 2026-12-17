@@ -167,3 +167,44 @@ def test_the_timing_report_fills_the_pass_column():
     assert d["passes"] == {"1": 2}
     md = jt.report(d)
     assert "| 1 | stock | 2 |" in md
+
+
+def test_koda_is_asked_at_the_plan_step_before_pass_1(tmp_path, monkeypatch):
+    """Grok Bot's #52 review: the asks go out at the plan step, so passes 1-2 give Koda time to deliver for pass 3."""
+    import koda_exchange as kx
+    sent = []
+    monkeypatch.setattr(kx, "send", lambda vid, needs, d: sent.append(needs) or
+                        {"video": vid, "at": 1.0, "requests": {str(x["n"]): {"n": x["n"]} for x in needs}})
+    monkeypatch.setattr(tv, "cfg", lambda t: {"koda_wait_min": 8})
+    p = {"scenes": [{"queries": ["hummingbird hovering feeder"]}, {"people": ["Ada Lovelace"], "photo": "Ada Lovelace"},
+                    {"queries": ["x"]}], "references": []}
+    rows = [{"n": 1, "mode": "still", "narration": "a", "prompt": "a hummingbird"},
+            {"n": 2, "mode": "still", "narration": "b", "prompt": "a portrait"},
+            {"n": 3, "mode": "explainer", "narration": "c", "prompt": "c"}]
+    (tmp_path / tv.KODA_EARLY).write_text('{"job": "OLD", "requests": {"9": {}}}', encoding="utf-8")
+    b = tv.koda_plan_asks(tmp_path, p, rows, job="J1")
+    assert [x["n"] for x in sent[0]] == [1, 2]                       # every picture beat; never an explainer
+    assert sent[0][0]["query"] == "hummingbird hovering feeder" and sent[0][1]["person"] == "Ada Lovelace"
+    assert tv.koda_early(tmp_path, "J1")["requests"] == b["requests"] and tv.koda_early(tmp_path, "J2") is None
+    src = Path(tv.__file__).read_text(encoding="utf-8")
+    plan = src[src.index("def cmd_plan("):src.index("__PLAN_DONE__")]
+    assert "koda_plan_asks(" in plan                                 # sent by the plan step itself
+    vis = src[src.index("def _visuals("):]
+    assert vis.index("koda_collect(early_b") < vis.index("r = real_rungs(s, n, sc, real, True)")   # collected before pass 1
+
+
+def test_a_late_koda_answer_never_replaces_a_real_pick():
+    src = Path(tv.__file__).read_text(encoding="utf-8")
+    take = src[src.index("    def koda_take():"):src.index("# pass 2 ends with FLUX")]
+    assert "not in real" in take and '"person photo"' in take and "koda_use(got, only)" in take
+
+
+def test_a_step_deadline_scales_with_its_work():
+    med = {"bing": 40.0, "stage": 110.0}
+    assert tv.step_deadline("bing", 3, med) == 180.0            # 3 beats x 40 s x 1.5
+    assert tv.step_deadline("bing", 0, med) == tv.STEP_MIN_S    # floor 60 s
+    assert tv.step_deadline("stage", 10, med) == tv.STEP_MAX_S  # cap 600 s
+    got = []
+    tv.run_steps(["bing", "stage"], [(1,), (2,)], lambda s, left, dl: got.append((s, dl)) or left,
+                 lambda s, n: tv.step_deadline(s, n, med), now=lambda: 0.0)
+    assert got == [("bing", 120.0), ("stage", 330.0)]
