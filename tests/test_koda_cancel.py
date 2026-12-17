@@ -74,3 +74,15 @@ def test_the_log_lines_say_what_happened():
     import video_qc as vqc
     assert "batches of up to 4" in Path(vqc.__file__).read_text(encoding="utf-8")
     assert "picture ask(s)" in Path(kx.__file__).read_text(encoding="utf-8")
+
+
+def test_a_beat_locked_on_an_ai_picture_keeps_its_koda_request_until_the_pictures_are_done():
+    """Grok Bot's #54 review: it can still be upgraded by Koda's answer."""
+    rows = [{"n": n, "asset": f"scene_{n:02d}.jpg"} for n in (1, 2, 3, 4)]
+    meta = {"scene_01.jpg": {"source": "stock"}, "scene_02.jpg": {"source": "cloudflare"},
+            "scene_03.jpg": {"source": "person photo"}, "scene_04.jpg": {"source": "card"}}
+    assert tv.real_locks([1, 2, 3, 4], rows, meta) == [1, 3]
+    src = Path(tv.__file__).read_text(encoding="utf-8")
+    for k in (1, 2, 3):
+        i = src.index(f'"the beat locked in pass {k}")')
+        assert "real_locks(mark_passes(" in src[i - 300:i]

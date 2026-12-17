@@ -767,6 +767,15 @@ def koda_wait(ths, got, only, grace_s, stop, now=time.time, nap=lambda s: time.s
     return why
 
 
+def real_locks(beats, rows, meta):
+    """Of the beats that just locked, those on a REAL picture (stock, photo, person photo, own clip, archive): their
+    Koda requests can go. A beat on an AI-made or last-net picture can still be upgraded by Koda's answer, so its
+    request stays open until the pictures are done (Grok Bot's #54 review)."""
+    real = vqc.REAL_SOURCES | {"person photo"}
+    by_n = {r["n"]: r for r in rows}
+    return [n for n in beats or [] if n in by_n and (meta.get(by_n[n]["asset"]) or {}).get("source") in real]
+
+
 def mark_passes(rows, have, passes, k, ladder, why=lambda n: ""):
     """After pass k: every beat with a picture now and no pass yet locked in pass k; the others pending (nothing judged
     yet) or failed (judged and rejected, with the last reason). -> the beats that locked now."""
@@ -2110,8 +2119,9 @@ def _visuals(target):
             if r == "open":
                 open1.append((n, sc, real))
         rows_now = _rows(t)[1]
-        koda_cancel(mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 1, ladder,
-                                lambda n: last_reject(ladder[n]["tried"])), "the beat locked in pass 1")
+        koda_cancel(real_locks(mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 1, ladder,
+                                           lambda n: last_reject(ladder[n]["tried"])), rows_now, meta),
+                    "the beat locked in pass 1")
         log(f"pass 1 (ready sweep): {len(passes)} beat(s) locked, {len(open1)} open")
         for n, sc, real in open1:   # pass 2: the same rungs, now searching and downloading more, cheapest first
             if spent.get(n, 0.0) >= BEAT_BUDGET_S:
@@ -2439,8 +2449,9 @@ def _visuals(target):
     pending = ai_batch(pending, steps=("cloudflare",), to_flow=False)
     fg._save_meta(t, meta)
     rows_now = _rows(t)[1]
-    koda_cancel(mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 2, ladder,
-                                lambda n: last_reject(ladder[n]["tried"])), "the beat locked in pass 2")
+    koda_cancel(real_locks(mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 2, ladder,
+                                       lambda n: last_reject(ladder[n]["tried"])), rows_now, meta),
+                "the beat locked in pass 2")
     # pass 3, revisit: only what arrived since pass 1 - Koda's deliveries so far, for the beats still open (no wait)
     if koda.get("asked") and pending:
         arrived = pass3_arrivals(koda["got"], pending, koda.get("done", ()))
@@ -2449,8 +2460,9 @@ def _visuals(target):
             koda_use(arrived, set(arrived))
     rows_now = _rows(t)[1]
     pending = [x for x in pending if not _have(meta, t, next(r for r in rows_now if r["n"] == x[0]))]
-    koda_cancel(mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 3, ladder,
-                                lambda n: last_reject(ladder[n]["tried"])), "the beat locked in pass 3")
+    koda_cancel(real_locks(mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 3, ladder,
+                                       lambda n: last_reject(ladder[n]["tried"])), rows_now, meta),
+                "the beat locked in pass 3")
     # pass 4: the remaining rungs quickest first by measured median, each with a hard deadline; then Flow
     src4 = {}
     order, med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"), sources=src4)
