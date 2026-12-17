@@ -37,10 +37,11 @@ class Recorder:
         self.wrapped = []
 
     # --- recording -----------------------------------------------------------------------------------------------
-    def add(self, rung, secs, hit, beat="__current__"):
+    def add(self, rung, secs, hit, beat="__current__", error=False):
         b = self.beat_of() if beat == "__current__" else beat
         with self.lock:
-            self.calls.append({"beat": b, "rung": rung, "secs": round(float(secs), 2), "hit": bool(hit)})
+            self.calls.append(dict({"beat": b, "rung": rung, "secs": round(float(secs), 2), "hit": bool(hit)},
+                                   **({"error": True} if error else {})))
 
     def wrap(self, module, name, rung=None, hit=bool):
         """Replace module.name with a timed copy (undone by unwrap)."""
@@ -55,16 +56,17 @@ class Recorder:
             # parallel makers) cannot tell whose trail is current, so it is booked to "(prefetch)", never guessed
             beat = rec.beat_of() if threading.current_thread() is threading.main_thread() else PREFETCH
             t0 = time.time()
-            ok = False
+            ok, err = False, True
             try:
                 out = fn(*a, **k)
+                err = False
                 try:
                     ok = hit(out)
                 except Exception:
                     ok = False
                 return out
             finally:
-                rec.add(label, time.time() - t0, ok, beat=beat)
+                rec.add(label, time.time() - t0, ok, beat=beat, error=err)   # error: it raised (not a finished call)
 
         timed._timed = True
         setattr(module, name, timed)
