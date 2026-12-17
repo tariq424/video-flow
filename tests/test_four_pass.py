@@ -115,10 +115,11 @@ def test_a_pending_beat_picks_up_a_late_koda_delivery_in_pass_3():
 def test_pass_4_follows_the_measured_order_and_a_beat_stops_at_the_first_rung_that_fires(tmp_path):
     h = tmp_path / "timing_history"
     h.mkdir()
-    calls = [{"rung": "stage", "secs": 20}, {"rung": "stage", "secs": 30}, {"rung": "bing", "secs": 90},
-             {"rung": "imagebot batch", "secs": 60}, {"rung": "grok", "secs": 45}]
+    calls = [{"rung": "stage", "secs": 20, "hit": True}, {"rung": "stage", "secs": 30, "hit": True},
+             {"rung": "bing", "secs": 90, "hit": True}, {"rung": "imagebot batch", "secs": 60, "hit": True},
+             {"rung": "grok", "secs": 45, "hit": True}]
     (h / "old.json").write_text(json.dumps({"calls": calls}), encoding="utf-8")
-    order, med = tv.pass4_order(tmp_path, calls=[{"rung": "bing", "secs": 100}])
+    order, med = tv.pass4_order(tmp_path, calls=[{"rung": "bing", "secs": 100, "hit": True}])
     assert order == ["stage", "grok", "imagebot", "bing"] and med["bing"] == 95.0
     assert tv.pass4_order(tmp_path / "none")[0] == ["bing", "grok", "imagebot", "stage"]   # defaults, no history
     seen = []
@@ -208,3 +209,25 @@ def test_a_step_deadline_scales_with_its_work():
     tv.run_steps(["bing", "stage"], [(1,), (2,)], lambda s, left, dl: got.append((s, dl)) or left,
                  lambda s, n: tv.step_deadline(s, n, med), now=lambda: 0.0)
     assert got == [("bing", 120.0), ("stage", 330.0)]
+
+
+def test_only_finished_calls_count_and_each_median_says_where_it_came_from(tmp_path):
+    """Grok Bot's #52 note: timeouts, errors and misses never stretch a median; a rung with no record has a default."""
+    calls = [{"rung": "grok", "secs": 40, "hit": True}, {"rung": "grok", "secs": 170, "hit": False},   # a timeout
+             {"rung": "grok", "secs": 300, "hit": False, "error": True}, {"rung": "bing", "secs": 35, "hit": True},
+             {"rung": "grok", "secs": 60, "hit": False}]                                                 # a clean miss
+    src = {}
+    order, med = tv.pass4_order(tmp_path, calls=calls, sources=src)
+    assert med["grok"] == 50.0 and med["bing"] == 35.0   # 40 and the clean miss's 60; the timeout and the error left out
+    assert src["grok"] == "this job" and src["stage"] == "default" and med["stage"] == tv.PASS4_DEFAULT_S["stage"]
+    assert min(tv.PASS4_DEFAULT_S.values()) >= tv.DEFAULT_MED_S
+    import job_timing as jt
+    rec = jt.Recorder(tmp_path, job="J")
+    mod = type("M", (), {"f": staticmethod(lambda: 1 / 0), "g": staticmethod(lambda: True)})
+    rec.wrap(mod, "f", "grok")
+    rec.wrap(mod, "g", "bing")
+    with pytest.raises(ZeroDivisionError):
+        mod.f()
+    mod.g()
+    rec.unwrap()
+    assert rec.calls[0]["error"] is True and "error" not in rec.calls[1]

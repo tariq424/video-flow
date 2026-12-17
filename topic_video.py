@@ -640,7 +640,10 @@ KODA_GRACE_S = 90   # after the AI rungs and Flow: how long Koda's late answers 
 BEAT_BUDGET_S = 90
 AI_STEPS = ("cloudflare", "bing", "grok", "imagebot", "stage")
 PASS4_STEPS = ("bing", "grok", "imagebot", "stage")
-PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0, "cloudflare": 20.0}   # no history
+PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0, "cloudflare": 30.0}   # no record yet
+# a call that ran this long hit its rung's own timeout: it says nothing about the rung's speed (Grok Bot's #53 note)
+RUNG_TIMEOUT_S = {"bing": 300, "grok": 150, "imagebot": vl.IMAGEBOT_WAIT_S}
+DEFAULT_MED_S = 30.0   # Grok Bot's #52 note: a rung with no record and no default of its own (never the floor by accident)
 PASS4_RUNGS = {"bing": ("bing",), "grok": ("grok",), "imagebot": ("imagebot", "imagebot batch"), "stage": ("stage", "stylized"),
                "cloudflare": ("cloudflare",)}
 STEP_MIN_S, STEP_MAX_S = 60, 600   # Grok Bot's #52 review: a step's deadline = open beats x its median x 1.5, in these
@@ -648,13 +651,16 @@ STEP_MIN_S, STEP_MAX_S = 60, 600   # Grok Bot's #52 review: a step's deadline = 
 
 def step_deadline(step, n_open, med):
     """A step's hard deadline in seconds, scaled to its work."""
-    return max(STEP_MIN_S, min(STEP_MAX_S, n_open * float(med.get(step, PASS4_DEFAULT_S.get(step, 60.0))) * 1.5))
+    return max(STEP_MIN_S, min(STEP_MAX_S, n_open * float(med.get(step, PASS4_DEFAULT_S.get(step, DEFAULT_MED_S))) * 1.5))
 
 
-def pass4_order(t, calls=(), keep=10, job=None):
-    """Pass 4's steps quickest first: each step's median seconds per call across the last `keep` jobs' timing_history,
-    updated with this job's own calls; a step with no record takes its default. -> (order, {step: seconds})."""
+def pass4_order(t, calls=(), keep=10, job=None, sources=None):
+    """Pass 4's steps quickest first: each step's median seconds per FINISHED call - a picture made or a clean miss
+    (Grok Bot's #53 note: a miss took real time); a call that raised or ran into its rung's timeout is left out - across the last `keep` jobs' timing_history, updated with this job's own calls; a
+    step with no record takes its default. -> (order, {step: seconds}); `sources` (a dict) gets each value's origin:
+    "history", "this job", "history + this job" or "default"."""
     secs = {k: [] for k in PASS4_RUNGS}
+    origin = {k: set() for k in PASS4_RUNGS}
     files = sorted((Path(t) / "timing_history").glob("*.json"), key=lambda f: f.stat().st_mtime)
     hist = []
     for f in [f for f in files if f.stem != job][-keep:]:
@@ -662,11 +668,19 @@ def pass4_order(t, calls=(), keep=10, job=None):
             hist += json.loads(f.read_text(encoding="utf-8-sig")).get("calls") or []
         except (OSError, ValueError):
             continue
-    for c in list(hist) + list(calls):
-        for step, labels in PASS4_RUNGS.items():
-            if c.get("rung") in labels and c.get("secs") is not None:
-                secs[step].append(float(c["secs"]))
-    med = {k: (round(statistics.median(v), 1) if v else PASS4_DEFAULT_S[k]) for k, v in secs.items()}
+    for where, cs in (("history", hist), ("this job", list(calls))):
+        for c in cs:
+            if c.get("error") or c.get("secs") is None:
+                continue
+            if not c.get("hit") and float(c["secs"]) >= RUNG_TIMEOUT_S.get(c.get("rung"), float("inf")) - 5:
+                continue   # ran into its timeout
+            for step, labels in PASS4_RUNGS.items():
+                if c.get("rung") in labels:
+                    secs[step].append(float(c["secs"]))
+                    origin[step].add(where)
+    med = {k: (round(statistics.median(v), 1) if v else PASS4_DEFAULT_S.get(k, DEFAULT_MED_S)) for k, v in secs.items()}
+    if sources is not None:
+        sources.update({k: (" + ".join(x for x in ("history", "this job") if x in origin[k]) or "default") for k in secs})
     return sorted(PASS4_STEPS, key=lambda k: (med[k], PASS4_STEPS.index(k))), med
 
 
@@ -2081,7 +2095,7 @@ def _visuals(target):
 
     ib_used = [0]   # ImageBot pictures asked for in this video (imagebot_max)
 
-    def ai_batch(items, steps=AI_STEPS, to_flow=True, med=None):
+    def ai_batch(items, steps=AI_STEPS, to_flow=True, med=None, src=None):
         """The AI rungs for several scenes in the order `steps` (speed spec item 4: pass 2 runs Cloudflare alone, pass 4
         the rest in measured order), each step with a hard deadline; what is left goes to Flow (to_flow) -> what is left.
         Owner, 2026-12-13 ("collect all the assets which did not require GPU first"): every scene's picture is MADE
@@ -2156,8 +2170,13 @@ def _visuals(target):
                     ladder[n]["tried"].append(f"{rung}: skipped - {why}")
 
         if med is None:   # every batch has a hard deadline, scaled to its work (open beats x median x 1.5)
-            med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"))[1]
-        step_s = lambda step, n_open: step_deadline(step, n_open, med)   # noqa: E731
+            src = {}
+            med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"), sources=src)[1]
+
+        def step_s(step, n_open):
+            d = step_deadline(step, n_open, med)
+            log(f"AI step {step}: deadline {d:.0f} s ({n_open} beat(s) x {med.get(step)} s median ({(src or {}).get(step, 'default')}) x 1.5)")
+            return d
 
         def do_step(step, items, dl):
             nonlocal left
@@ -2388,10 +2407,11 @@ def _visuals(target):
     pending = [x for x in pending if not _have(meta, t, next(r for r in rows_now if r["n"] == x[0]))]
     mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 3, ladder, lambda n: last_reject(ladder[n]["tried"]))
     # pass 4: the remaining rungs quickest first by measured median, each with a hard deadline; then Flow
-    order, med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"))
+    src4 = {}
+    order, med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"), sources=src4)
     if pending:
-        log(f"pass 4: {len(pending)} beat(s); order by measured median: " + ", ".join(f"{k} {med[k]} s" for k in order))
-    ai_batch(pending, steps=order, med=med)
+        log(f"pass 4: {len(pending)} beat(s); order by measured median: " + ", ".join(f"{k} {med[k]} s ({src4[k]})" for k in order))
+    ai_batch(pending, steps=order, med=med, src=src4)
     fg._save_meta(t, meta)
 
     made_video = 0
