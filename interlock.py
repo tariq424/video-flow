@@ -165,16 +165,31 @@ class Lock:
 import contextlib
 
 
+WAITED = [0.0]   # seconds this process spent waiting for the GPU lock (a job's own time excludes them)
+ON_WAIT = []     # callbacks (desc, holder, secs) for every wait over 2 s - job_timing books them (Grok Bot, trial 2)
+
+
 @contextlib.contextmanager
 def gpu(desc, log=print, after=None):
     """Hold the shared GPU lock (Video Studio's) for one GPU stage. Waits, saying who holds it. `after()` runs before
     the release - e.g. unloading a model so the VRAM is free for whoever is next."""
     lk = Lock("gpu")
     t0 = time.time()
-    lk.acquire("video-factory: " + desc, on_wait=lambda m: log(
-        "waiting for the GPU: in use by %s; this step starts when it is free" % describe(m)))
+    holder = []
+
+    def waiting(m):
+        holder.append(describe(m))
+        log("waiting for the GPU: in use by %s; this step starts when it is free" % describe(m))
+    lk.acquire("video-factory: " + desc, on_wait=waiting)
     if time.time() - t0 > 2:
-        log("got the GPU after %.0f s" % (time.time() - t0))
+        secs = time.time() - t0
+        WAITED[0] += secs
+        log("got the GPU after %.0f s (held by %s)" % (secs, holder[0] if holder else "another job"))
+        for cb in list(ON_WAIT):
+            try:
+                cb(desc, holder[0] if holder else "another job", secs)
+            except Exception:
+                pass
     try:
         yield
     finally:

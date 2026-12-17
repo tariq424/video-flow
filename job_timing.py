@@ -35,13 +35,22 @@ class Recorder:
         self.t0 = time.time()
         self.job = job or time.strftime("%Y%m%d_%H%M%S")
         self.wrapped = []
+        self._tl = threading.local()
 
     # --- recording -----------------------------------------------------------------------------------------------
-    def add(self, rung, secs, hit, beat="__current__", error=False):
+    def add(self, rung, secs, hit, beat="__current__", error=False, nested=False):
         b = self.beat_of() if beat == "__current__" else beat
         with self.lock:
             self.calls.append(dict({"beat": b, "rung": rung, "secs": round(float(secs), 2), "hit": bool(hit)},
-                                   **({"error": True} if error else {})))
+                                   **({"error": True} if error else {}), **({"nested": True} if nested else {})))
+
+    def add_wait(self, desc, holder, secs):
+        """A wait for the shared GPU lock (interlock.ON_WAIT): booked to the beat it held up, with who held the GPU.
+        It is not the beat's own work: per-beat seconds and the 90 s budget leave it out (Grok Bot, trial 2)."""
+        b = self.beat_of() if threading.current_thread() is threading.main_thread() else PREFETCH
+        with self.lock:
+            self.calls.append({"beat": b, "rung": "gpu wait", "secs": round(float(secs), 2), "hit": False, "wait": True,
+                               "holder": str(holder)[:120], "for": str(desc)[:80]})
 
     def wrap(self, module, name, rung=None, hit=bool):
         """Replace module.name with a timed copy (undone by unwrap)."""
@@ -55,6 +64,8 @@ class Recorder:
             # the beat is fixed when the call STARTS (Grok Bot's review): a call from another thread (prefetch,
             # parallel makers) cannot tell whose trail is current, so it is booked to "(prefetch)", never guessed
             beat = rec.beat_of() if threading.current_thread() is threading.main_thread() else PREFETCH
+            depth = getattr(rec._tl, "depth", 0)   # a rung inside another (stock video -> judge) is nested: its time
+            rec._tl.depth = depth + 1              # is already in the outer call's, so a beat never counts it twice
             t0 = time.time()
             ok, err = False, True
             try:
@@ -66,7 +77,8 @@ class Recorder:
                     ok = False
                 return out
             finally:
-                rec.add(label, time.time() - t0, ok, beat=beat, error=err)   # error: it raised (not a finished call)
+                rec._tl.depth = depth
+                rec.add(label, time.time() - t0, ok, beat=beat, error=err, nested=depth > 0)   # error: it raised
 
         timed._timed = True
         setattr(module, name, timed)
@@ -147,18 +159,25 @@ def summarize(d):
     calls = d.get("calls") or []
     per_rung, per_beat = {}, {}
     for c in calls:
+        b = per_beat.setdefault(c["beat"], {"secs": 0.0, "judge": 0, "rungs": {}, "gpu_wait": 0.0})
+        if c.get("wait"):   # a GPU wait sits inside an outer call: out of the beat's own seconds, shown on its own
+            b["gpu_wait"] += c["secs"]
+            b["secs"] -= c["secs"]
+            b["rungs"]["gpu wait"] = round(b["rungs"].get("gpu wait", 0.0) + c["secs"], 1)
+            continue
         r = per_rung.setdefault(c["rung"], {"tries": 0, "hits": 0, "secs": []})
         r["tries"] += 1
         r["hits"] += int(c["hit"])
         r["secs"].append(c["secs"])
-        b = per_beat.setdefault(c["beat"], {"secs": 0.0, "judge": 0, "rungs": {}})
         if c["rung"] == "judge":
             b["judge"] += 1
-        b["secs"] += c["secs"]
+        if not c.get("nested"):   # Grok Bot, trial 2: nested calls are inside their outer call's seconds already
+            b["secs"] += c["secs"]
         b["rungs"][c["rung"]] = round(b["rungs"].get(c["rung"], 0.0) + c["secs"], 1)
     rungs = {k: {"tries": v["tries"], "hits": v["hits"], "median_s": _med(v["secs"]), "total_s": round(sum(v["secs"]), 1)}
              for k, v in per_rung.items()}
-    beats = {k: {"secs": round(v["secs"], 1), "judge_calls": v["judge"], "rungs": v["rungs"]} for k, v in per_beat.items()}
+    beats = {k: {"secs": round(max(0.0, v["secs"]), 1), "judge_calls": v["judge"], "rungs": v["rungs"],
+                 "gpu_wait": round(v["gpu_wait"], 1)} for k, v in per_beat.items()}
     slow = {k: v for k, v in beats.items() if isinstance(k, int) and v["secs"] > SLOW_BEAT_S}
     return rungs, beats, slow
 
@@ -203,6 +222,10 @@ def report(d):
                                                                                     key=lambda x: -x[1])) or "none"),
               "- vetoes: " + (", ".join(f"{k} {v}" for k, v in sorted((j.get("vetoes") or {}).items(),
                                                                      key=lambda x: -x[1])) or "none")]
+    waits = [c for c in d.get("calls") or [] if c.get("wait")]
+    if waits:   # who held the shared GPU, and whom it held up (Grok Bot, trial 2)
+        L += ["", "## GPU waits", ""] + [f"- {c['secs']:.0f} s, beat {c['beat']} ({c.get('for')}): GPU held by {c.get('holder')}"
+                                          for c in waits]
     trips = d.get("trips") or []
     if trips:   # speed spec item 5: every rung (or Koda kind) switched off for the job, and why
         L += ["", "## Switched off for this job", ""] + [f"- {x.get('rung')}: {x.get('why')}" for x in trips]
