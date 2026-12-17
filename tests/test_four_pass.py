@@ -214,10 +214,11 @@ def test_a_step_deadline_scales_with_its_work():
 def test_only_finished_calls_count_and_each_median_says_where_it_came_from(tmp_path):
     """Grok Bot's #52 note: timeouts, errors and misses never stretch a median; a rung with no record has a default."""
     calls = [{"rung": "grok", "secs": 40, "hit": True}, {"rung": "grok", "secs": 170, "hit": False},   # a timeout
-             {"rung": "grok", "secs": 300, "hit": False, "error": True}, {"rung": "bing", "secs": 35, "hit": True}]
+             {"rung": "grok", "secs": 300, "hit": False, "error": True}, {"rung": "bing", "secs": 35, "hit": True},
+             {"rung": "grok", "secs": 60, "hit": False}]                                                 # a clean miss
     src = {}
     order, med = tv.pass4_order(tmp_path, calls=calls, sources=src)
-    assert med["grok"] == 40.0 and med["bing"] == 35.0
+    assert med["grok"] == 50.0 and med["bing"] == 35.0   # 40 and the clean miss's 60; the timeout and the error left out
     assert src["grok"] == "this job" and src["stage"] == "default" and med["stage"] == tv.PASS4_DEFAULT_S["stage"]
     assert min(tv.PASS4_DEFAULT_S.values()) >= tv.DEFAULT_MED_S
     import job_timing as jt

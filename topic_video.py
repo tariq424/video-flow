@@ -641,6 +641,8 @@ BEAT_BUDGET_S = 90
 AI_STEPS = ("cloudflare", "bing", "grok", "imagebot", "stage")
 PASS4_STEPS = ("bing", "grok", "imagebot", "stage")
 PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0, "cloudflare": 30.0}   # no record yet
+# a call that ran this long hit its rung's own timeout: it says nothing about the rung's speed (Grok Bot's #53 note)
+RUNG_TIMEOUT_S = {"bing": 300, "grok": 150, "imagebot": vl.IMAGEBOT_WAIT_S}
 DEFAULT_MED_S = 30.0   # Grok Bot's #52 note: a rung with no record and no default of its own (never the floor by accident)
 PASS4_RUNGS = {"bing": ("bing",), "grok": ("grok",), "imagebot": ("imagebot", "imagebot batch"), "stage": ("stage", "stylized"),
                "cloudflare": ("cloudflare",)}
@@ -653,8 +655,8 @@ def step_deadline(step, n_open, med):
 
 
 def pass4_order(t, calls=(), keep=10, job=None, sources=None):
-    """Pass 4's steps quickest first: each step's median seconds per FINISHED call (a picture made - timeouts, errors
-    and misses never stretch it) across the last `keep` jobs' timing_history, updated with this job's own calls; a
+    """Pass 4's steps quickest first: each step's median seconds per FINISHED call - a picture made or a clean miss
+    (Grok Bot's #53 note: a miss took real time); a call that raised or ran into its rung's timeout is left out - across the last `keep` jobs' timing_history, updated with this job's own calls; a
     step with no record takes its default. -> (order, {step: seconds}); `sources` (a dict) gets each value's origin:
     "history", "this job", "history + this job" or "default"."""
     secs = {k: [] for k in PASS4_RUNGS}
@@ -668,8 +670,10 @@ def pass4_order(t, calls=(), keep=10, job=None, sources=None):
             continue
     for where, cs in (("history", hist), ("this job", list(calls))):
         for c in cs:
-            if not c.get("hit") or c.get("error") or c.get("secs") is None:
+            if c.get("error") or c.get("secs") is None:
                 continue
+            if not c.get("hit") and float(c["secs"]) >= RUNG_TIMEOUT_S.get(c.get("rung"), float("inf")) - 5:
+                continue   # ran into its timeout
             for step, labels in PASS4_RUNGS.items():
                 if c.get("rung") in labels:
                     secs[step].append(float(c["secs"]))
