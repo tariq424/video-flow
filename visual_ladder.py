@@ -63,9 +63,15 @@ def _later(kind, scene, rest, d, start):
         MORE[(kind, _skey(scene))] = (rest, d, start)
 
 
+READY_ONLY = [False]   # speed spec item 4, pass 1: judge only what is already on disk - no search, no download
+
+
 def _batches(kind, scene, first, getter):
-    """The downloaded candidates, then - only if none of them was taken - the rest, downloaded now."""
+    """The downloaded candidates, then - only if none of them was taken - the rest, downloaded now (never in pass 1:
+    the rest waits for pass 2)."""
     yield first or []
+    if READY_ONLY[0]:
+        return
     m = MORE.pop((kind, _skey(scene)), None)
     if m:
         rest = [c for c in m[0] if not taken(c[1] if kind == "person" else c)]
@@ -77,7 +83,6 @@ def _batches(kind, scene, first, getter):
 TRACE = []   # every rung attempt of the current scene ("photo commons: does not fit ..."), read by topic_video
 
 
-import threading
 _TL = threading.local()   # a prefetch thread collects its trail lines here (replayed into the right beat later)
 
 
@@ -918,7 +923,7 @@ def hd_fetch(budget=600):
 @_one_shot
 def stock_video(scene, out_mp4, ask, tmp):
     k = _skey(scene)
-    items = PRE[k].get("stock") if k in PRE and "stock" in PRE[k] else stock_prefetch(scene, Path(tmp) / "stock_live")
+    items = PRE[k].get("stock") if k in PRE and "stock" in PRE[k] else [] if READY_ONLY[0] else stock_prefetch(scene, Path(tmp) / "stock_live")
     if not items and ("stock", k) not in MORE:
         return None
     with vision_session("stock clips"):
@@ -1110,7 +1115,7 @@ def person_photo(scene, out_jpg):
     if not any(str(x).strip() for x in scene.get("people") or []):
         return None
     k = _skey(scene)
-    items = PRE[k].get("person") if k in PRE and "person" in PRE[k] else person_prefetch(scene, Path(out_jpg).parent / "person_live")
+    items = PRE[k].get("person") if k in PRE and "person" in PRE[k] else [] if READY_ONLY[0] else person_prefetch(scene, Path(out_jpg).parent / "person_live")
     if items or ("person", k) in MORE:
         with vision_session("person photos"):
             for name, c, jpg in (x for b in _batches("person", scene, items, _person_get) for x in b):
@@ -1164,7 +1169,7 @@ def _photo_get(cands, d, start):
 @_one_shot
 def real_photo(scene, out_jpg, ask):
     k = _skey(scene)
-    items = PRE[k].get("photo") if k in PRE and "photo" in PRE[k] else photo_prefetch(scene, Path(out_jpg).parent / "photo_live")
+    items = PRE[k].get("photo") if k in PRE and "photo" in PRE[k] else [] if READY_ONLY[0] else photo_prefetch(scene, Path(out_jpg).parent / "photo_live")
     if items or ("photo", k) in MORE:
         with vision_session("photos"):
             for c, jpg in (x for b in _batches("photo", scene, items, _photo_get) for x in b):

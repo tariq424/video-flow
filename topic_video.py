@@ -24,6 +24,7 @@ import datetime
 import json
 import contextlib
 import shutil
+import statistics
 import os
 import re
 import sys
@@ -627,6 +628,86 @@ def _clean_queries(v, fallback=""):
 
 SPLIT_WORKERS = 8
 KODA_GRACE_S = 90   # after the AI rungs and Flow: how long Koda's late answers may still take
+
+# --- the four-pass walk (Grok Bot's speed spec, item 4) -----------------------------------------------------------------
+# pass 1, ready sweep: what is on disk - the beat's asset, the owner's clips, prefetched candidates (judged, one cached
+#         call each); nothing searched or downloaded. A beat with nothing on disk is pending, not failed.
+# pass 2: the fast rungs cheapest first - person photo, stock, real photos (now fetching more), Koda asked, then FLUX.
+# pass 3, revisit: only what arrived since (Koda deliveries), for the beats still open. Nothing waits.
+# pass 4: the remaining rungs quickest first by measured median (timing_history), each with a hard deadline, then Flow,
+#         then the last nets; the lit card is the floor. A beat spends at most BEAT_BUDGET_S of its OWN time in passes
+#         1-3 (batch time is shared and not counted), then goes to pass 4.
+BEAT_BUDGET_S = 90
+AI_STEPS = ("cloudflare", "bing", "grok", "imagebot", "stage")
+PASS4_STEPS = ("bing", "grok", "imagebot", "stage")
+PASS4_DEFAULT_S = {"bing": 40.0, "grok": 55.0, "imagebot": 75.0, "stage": 110.0}   # only when there is no history
+PASS4_RUNGS = {"bing": ("bing",), "grok": ("grok",), "imagebot": ("imagebot", "imagebot batch"), "stage": ("stage", "stylized")}
+
+
+def pass4_order(t, calls=(), keep=10, job=None):
+    """Pass 4's steps quickest first: each step's median seconds per call across the last `keep` jobs' timing_history,
+    updated with this job's own calls; a step with no record takes its default. -> (order, {step: seconds})."""
+    secs = {k: [] for k in PASS4_STEPS}
+    files = sorted((Path(t) / "timing_history").glob("*.json"), key=lambda f: f.stat().st_mtime)
+    hist = []
+    for f in [f for f in files if f.stem != job][-keep:]:
+        try:
+            hist += json.loads(f.read_text(encoding="utf-8-sig")).get("calls") or []
+        except (OSError, ValueError):
+            continue
+    for c in list(hist) + list(calls):
+        for step, labels in PASS4_RUNGS.items():
+            if c.get("rung") in labels and c.get("secs") is not None:
+                secs[step].append(float(c["secs"]))
+    med = {k: (round(statistics.median(v), 1) if v else PASS4_DEFAULT_S[k]) for k, v in secs.items()}
+    return sorted(PASS4_STEPS, key=lambda k: (med[k], PASS4_STEPS.index(k))), med
+
+
+def run_steps(steps, left, do_step, step_s, now=time.time):
+    """Pass 4's walk: each step in order gets only the beats still open and its own hard deadline; a beat that fired
+    is gone from `left` and never reaches a later step. -> the beats no step fired for."""
+    for step in steps:
+        if not left:
+            break
+        left = do_step(step, list(left), now() + step_s)
+    return left
+
+
+def pass3_arrivals(got, pending, done=()):
+    """Pass 3: the deliveries that arrived (so far - nothing waits) for beats still open and not judged yet."""
+    open_n = {x[0] for x in pending}
+    return {n: v for n, v in dict(got).items() if n in open_n and n not in set(done)}
+
+
+def mark_passes(rows, have, passes, k, ladder, why=lambda n: ""):
+    """After pass k: every beat with a picture now and no pass yet locked in pass k; the others pending (nothing judged
+    yet) or failed (judged and rejected, with the last reason). -> the beats that locked now."""
+    now_locked = []
+    for s in rows:
+        n = s["n"]
+        e = ladder.setdefault(n, {"tried": []})
+        if n in passes:
+            continue
+        if have(s):
+            passes[n] = k
+            e.update(state="locked", locked_pass=k, asset=s["asset"])
+            now_locked.append(n)
+        else:
+            w = why(n)
+            e.update(state="failed" if w else "pending", reason=w)
+    return now_locked
+
+
+REJECT_LINE = re.compile(r"does not fit|veto:|mostly text|overlay|garbled|not the person|wrong person", re.I)
+
+
+def last_reject(trail):
+    """The beat's last judged-and-rejected line, '' when nothing was judged (pending, not failed)."""
+    for x in reversed(list(trail or [])):
+        x = str(x)
+        if REJECT_LINE.search(x) and "skipped" not in x:
+            return x[:200]
+    return ""
 
 
 def split_shots(p, wpm=150, lo=10, hi=28):
@@ -1675,7 +1756,7 @@ def cmd_visuals(target):
     vl.reset_spin()    # speed spec item 5: rungs switched off last job are back on
     import koda_exchange as _kx
     _kx.reset_job()    # speed spec item 6: a kind of Koda ask switched off last job is back on
-    TIMING.update(rec=rec, ladder=None)
+    TIMING.update(rec=rec, ladder=None, passes={})
     for name, label, hit in TIMED:
         rec.wrap(vl, name, label, hit)
     me = sys.modules[__name__]
@@ -1689,7 +1770,7 @@ def cmd_visuals(target):
             lad = TIMING["ladder"]
             if lad is None:
                 lad = json.loads((t / "ladder.json").read_text(encoding="utf-8")) if (t / "ladder.json").is_file() else {}
-            d = rec.save(lad, judge=vl.judge_stats(),
+            d = rec.save(lad, judge=vl.judge_stats(), passes=TIMING.get("passes"),
                          trips=list(vl.SPIN["trips"]) + [{"rung": f"koda {k}", "why": w} for k, w in _kx.OFF.items()])
             rungs, _, slow = jt.summarize(d)
             log(f"timing: pictures {d['visuals_s'] / 60:.1f} min; " + ", ".join(
@@ -1778,6 +1859,69 @@ def _visuals(target):
     def no_look(s):
         return _have(meta, t, s) or s["n"] in own or bool(_refs_of(p, s["n"] - 1))
     walk = sorted(rows, key=lambda s: 0 if no_look(s) else 2 if s["mode"] == "explainer" else 1)
+    passes = TIMING["passes"] = {}   # beat -> the pass it locked in (the timing report's pass column)
+    spent = {}   # beat -> seconds of its OWN work in passes 1-3 (BEAT_BUDGET_S)
+    open1 = []   # the beats pass 1 left open
+
+    def real_rungs(s, n, sc, real, ready):
+        """The free real-picture rungs for one beat, cheapest first -> "locked" / "flow" / "open". ready (pass 1): only
+        candidates already on disk are judged - nothing is searched or downloaded (visual_ladder.READY_ONLY)."""
+        log(f"[{n:02d}] {s['narration'][:70]}..." + (" (pass 1: ready on disk only)" if ready else " (pass 2)"))
+        if real.get("people") and not p.get("legal"):   # a real, named person: a free photo of THEM first (owner, 2026-12-12)
+            cand = t / f"scene_{n:02d}_person.jpg"
+            c = vl.person_photo(real, cand)
+            if c and cand.is_file():
+                if s["mode"] == "video":
+                    text = _set_video_tag(t, n, False)
+                    text, rows_now = _rows(t)
+                    s = next(r for r in rows_now if r["n"] == n)
+                os.replace(cand, t / s["asset"])
+                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "person photo", "ts": now(), "credit": c["credit"]}
+                credits.append(c["credit"])
+                return "locked"
+        photo_tried = False
+        if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
+            photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
+            cand = t / f"scene_{n:02d}_archive_photo.jpg"
+            c = vl.real_photo(real, cand, ask)
+            if c and cand.is_file():
+                if s["mode"] == "video":
+                    text = _set_video_tag(t, n, False)
+                    text, rows_now = _rows(t)
+                    s = next(r for r in rows_now if r["n"] == n)
+                os.replace(cand, t / s["asset"])
+                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
+                credits.append(c["credit"])
+                return "locked"
+            if cand.is_file(): cand.unlink()
+        c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
+        if c:
+            if s["mode"] != "video":
+                text = _set_video_tag(t, n, True)
+            text, rows_now = _rows(t)
+            sv = next(r for r in rows_now if r["n"] == n)
+            data = (t / f"scene_{n:02d}.mp4").read_bytes()
+            fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "stock")
+            meta[sv["asset"]]["credit"] = c["credit"]   # kept with the scene: a later rebuild still credits it
+            credits.append(c["credit"])
+            return "locked"
+        if ready and s["mode"] == "video":
+            return "open"   # pass 1: a clip scene's Veo / still decision waits for pass 2's full stock search
+        if s["mode"] == "video" and used < daily:
+            log(f"[{n:02d}] no stock footage -> Veo clip in Flow")
+            flow_n.append(n)
+            return "flow"
+        if s["mode"] == "video":
+            text = _set_video_tag(t, n, False)
+            text, rows_now = _rows(t)
+            s = next(r for r in rows_now if r["n"] == n)
+        c = None if photo_tried else vl.real_photo(real, t / s["asset"], ask)
+        if c:
+            meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
+            credits.append(c["credit"])
+            return "locked"
+        return "open"
+
     try:
         for s in walk:
             n, i = s["n"], s["n"] - 1
@@ -1827,59 +1971,33 @@ def _visuals(target):
                 log(f"[{n:02d}] recurring character/place -> Flow")
                 flow_n.append(n)
                 continue
-            log(f"[{n:02d}] {s['narration'][:70]}...")
-            if real.get("people") and not p.get("legal"):   # a real, named person: a free photo of THEM first (owner, 2026-12-12)
-                cand = t / f"scene_{n:02d}_person.jpg"
-                c = vl.person_photo(real, cand)
-                if c and cand.is_file():
-                    if s["mode"] == "video":
-                        text = _set_video_tag(t, n, False)
-                        text, rows_now = _rows(t)
-                        s = next(r for r in rows_now if r["n"] == n)
-                    os.replace(cand, t / s["asset"])
-                    meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "person photo", "ts": now(), "credit": c["credit"]}
-                    credits.append(c["credit"])
-                    continue
-            photo_tried = False
-            if p.get("legal"):   # owner 2026-12-07 eve: in Legal Mode the archives (NASA etc. above, then Openverse / Wikimedia
-                photo_tried = True   # CC and public-domain photos) always go before stock; with Legal Mode off stock stays first
-                cand = t / f"scene_{n:02d}_archive_photo.jpg"
-                c = vl.real_photo(real, cand, ask)
-                if c and cand.is_file():
-                    if s["mode"] == "video":
-                        text = _set_video_tag(t, n, False)
-                        text, rows_now = _rows(t)
-                        s = next(r for r in rows_now if r["n"] == n)
-                    os.replace(cand, t / s["asset"])
-                    meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
-                    credits.append(c["credit"])
-                    continue
-                if cand.is_file(): cand.unlink()
-            c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
-            if c:
-                if s["mode"] != "video":
-                    text = _set_video_tag(t, n, True)
-                text, rows_now = _rows(t)
-                sv = next(r for r in rows_now if r["n"] == n)
-                data = (t / f"scene_{n:02d}.mp4").read_bytes()
-                fg._save_asset(t, meta, {"n": n, "mode": "video", "asset": sv["asset"], "hash": sv["hash"]}, data, "stock")
-                meta[sv["asset"]]["credit"] = c["credit"]   # kept with the scene: a later rebuild still credits it
-                credits.append(c["credit"])
+            t_beat = time.time()
+            vl.READY_ONLY[0] = True
+            try:
+                r = real_rungs(s, n, sc, real, True)
+            finally:
+                vl.READY_ONLY[0] = False
+                spent[n] = spent.get(n, 0.0) + time.time() - t_beat
+            if r == "open":
+                open1.append((n, sc, real))
+        rows_now = _rows(t)[1]
+        mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 1, ladder, lambda n: last_reject(ladder[n]["tried"]))
+        log(f"pass 1 (ready sweep): {len(passes)} beat(s) locked, {len(open1)} open")
+        for n, sc, real in open1:   # pass 2: the same rungs, now searching and downloading more, cheapest first
+            if spent.get(n, 0.0) >= BEAT_BUDGET_S:
+                log(f"[{n:02d}] over its {BEAT_BUDGET_S} s budget ({spent[n]:.0f} s) - straight to pass 4")
+                ladder[n]["tried"].append(f"budget: {spent[n]:.0f} s spent in passes 1-2 - pass 4 next")
+                pending.append((n, sc, real))
                 continue
-            if s["mode"] == "video" and used < daily:
-                log(f"[{n:02d}] no stock footage -> Veo clip in Flow")
-                flow_n.append(n)
-                continue
-            if s["mode"] == "video":
-                text = _set_video_tag(t, n, False)
-                text, rows_now = _rows(t)
-                s = next(r for r in rows_now if r["n"] == n)
-            c = None if photo_tried else vl.real_photo(real, t / s["asset"], ask)
-            if c:
-                meta[s["asset"]] = {"prompt_hash": s["hash"], "source": "photo", "ts": now(), "credit": c["credit"]}
-                credits.append(c["credit"])
-                continue
-            pending.append((n, sc, real))   # no real picture yet: Koda next, then the AI rungs
+            s = next(r for r in _rows(t)[1] if r["n"] == n)
+            vl.TRACE = ladder[n]["tried"]
+            t_beat = time.time()
+            try:
+                r = real_rungs(s, n, sc, real, False)
+            finally:
+                spent[n] = spent.get(n, 0.0) + time.time() - t_beat
+            if r == "open":
+                pending.append((n, sc, real))   # no real picture yet: Koda is asked, then FLUX, pass 3, pass 4
     finally:
         gpu.__exit__(None, None, None)   # unloads the model and frees the GPU, also on an error (VF-R02)
     hd_th = threading.Thread(target=vl.hd_fetch, name="hd-fetch", daemon=True)   # stock winners' HD files, no GPU
@@ -1890,12 +2008,13 @@ def _visuals(target):
 
     ib_used = [0]   # ImageBot pictures asked for in this video (imagebot_max)
 
-    def ai_batch(items):
-        """The AI rungs for several scenes: Cloudflare (two tries), Bing Image Creator, Grok, a STAGE scene, then Flow.
+    def ai_batch(items, steps=AI_STEPS, to_flow=True):
+        """The AI rungs for several scenes in the order `steps` (speed spec item 4: pass 2 runs Cloudflare alone, pass 4
+        the rest in measured order), each step with a hard deadline; what is left goes to Flow (to_flow) -> what is left.
         Owner, 2026-12-13 ("collect all the assets which did not require GPU first"): every scene's picture is MADE
         first (Cloudflare in parallel, Bing one after another - no GPU), then they are all checked in one GPU session."""
         if not items:
-            return
+            return []
         srow = {r["n"]: r for r in _rows(t)[1]}
         left = list(items)
         th = ahead["thread"]
@@ -1963,104 +2082,130 @@ def _visuals(target):
                 for n, _, _ in left:
                     ladder[n]["tried"].append(f"{rung}: skipped - {why}")
 
-        if left and vl.CF_EXHAUSTED:
-            skipped("cloudflare", "today's free allowance is used up")
-        for k in range(1):   # speed spec item 5: no second call with the same prompt (it was two tries)
-            if not left or vl.CF_EXHAUSTED or vl.spin_off("cloudflare"):
-                break
-            log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
-            res = vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=300)
-            left = check_all([promote(it, r) for it, r in zip(left, res)], f"cloudflare (try {k + 1})", "cloudflare")
-        if left and vl.BING_OFF:
-            skipped("bing creator", f"off for this run ({str(vl.BING_OFF)[:100]})")
-        if left and not vl.BING_OFF:   # Bing Image Creator (owner, 2026-12-12): one browser, one picture at a time
-            log(f"AI stills: Bing Image Creator for {len(left)} scene(s) ...")
-            if th and th.is_alive():
-                th.join()   # it stops after its current picture (closed): one browser, one picture at a time
-            made = []
-            for n, sc, _ in left:
-                vl.TRACE = ladder[n]["tried"]
-                made.append(premade(n, "bing") or vl.bing_make(sc, t / srow[n]["asset"]))
-            left = check_all(made, "bing creator", "bing")
-        if left and (not cfg(t).get("grok_on", True) or vl.GROK_OFF):
-            skipped("grok", "turned off in the settings (grok_on)" if not cfg(t).get("grok_on", True)
-                    else f"off for this run ({str(vl.GROK_OFF)[:100]})")
-        if left and cfg(t).get("grok_on", True) and not vl.GROK_OFF:   # Grok (owner 2026-12-14): its own signed-in
-            log(f"AI stills: Grok for {len(left)} scene(s) ...")   # profile, one picture at a time (~50 s each)
-            made = []
-            for n, sc, _ in left:
-                vl.TRACE = ladder[n]["tried"]
-                part = stage / f"scene_{n:02d}_grok.jpg"
-                made.append(promote((n, sc, None), part if vl.grok_make(sc, part) else None))
-            left = check_all(made, "grok", "grok")
-        c = cfg(t)
-        cap = None if c.get("imagebot_max") is None else int(c.get("imagebot_max"))   # None: no cap (owner 2026-12-16)
-        if left and (not c.get("imagebot_enabled", True) or vl.IMAGEBOT_OFF or (cap is not None and ib_used[0] >= cap)):
-            skipped("imagebot", "turned off in the settings (imagebot_enabled)" if not c.get("imagebot_enabled", True)
-                    else f"off for this run ({str(vl.IMAGEBOT_OFF)[:100]})" if vl.IMAGEBOT_OFF
-                    else f"this video's cap of {cap} ImageBot picture(s) is used")
-        elif left:
-            # ImageBot (owner 2026-12-15): Grok Bot's ImageBot through the local bridge - one at a time (one app window),
-            # at most imagebot_max shots per video, each cut at ~3 min; a miss climbs on like any other rung
-            turns = imagebot_turns([x[0] for x in left], cap, ib_used[0])   # the cap is per VIDEO
-            log(f"AI stills: ImageBot for {sum(turns.values())} of {len(left)} scene(s) ...")
-            asks = [(n, sc, stage / f"scene_{n:02d}_imagebot.jpg") for n, sc, _ in left if turns[n]]
-            for n, sc, _ in left:
-                if not turns[n]:
-                    ladder[n]["tried"].append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
-            got, pool = {}, {}
-            if c.get("imagebot_batch", True) and len(asks) > 1:
-                # Grok Bot's review 2026-12-15: up to 8 shots in ONE ImageBot message instead of one message (~70 s) each
-                for i in range(0, len(asks), vl.IMAGEBOT_BATCH_MAX):
-                    chunk = asks[i:i + vl.IMAGEBOT_BATCH_MAX]
-                    if vl.IMAGEBOT_OFF:
-                        for n, _, _ in chunk:
-                            ladder[n]["tried"].append(f"imagebot: skipped - off for this run ({str(vl.IMAGEBOT_OFF)[:100]})")
+        step_s = int(cfg(t).get("pass4_step_s", 600))   # speed spec item 4: every batch has a hard deadline
+
+        def do_step(step, items, dl):
+            nonlocal left
+            left = items
+            if step == "cloudflare":
+                if left and vl.CF_EXHAUSTED:
+                    skipped("cloudflare", "today's free allowance is used up")
+                for k in range(1):   # speed spec item 5: no second call with the same prompt (it was two tries)
+                    if not left or vl.CF_EXHAUSTED or vl.spin_off("cloudflare"):
+                        break
+                    log(f"AI stills: Cloudflare try {k + 1} for {len(left)} scene(s) ...")
+                    res = vl._parallel(lambda it, k=k: cf_make(it, k), left, workers=4, budget=max(30, min(300, dl - time.time())))
+                    left = check_all([promote(it, r) for it, r in zip(left, res)], f"cloudflare (try {k + 1})", "cloudflare")
+
+            elif step == "bing":
+                if left and vl.BING_OFF:
+                    skipped("bing creator", f"off for this run ({str(vl.BING_OFF)[:100]})")
+                if left and not vl.BING_OFF:   # Bing Image Creator (owner, 2026-12-12): one browser, one picture at a time
+                    log(f"AI stills: Bing Image Creator for {len(left)} scene(s) ...")
+                    if th and th.is_alive():
+                        th.join()   # it stops after its current picture (closed): one browser, one picture at a time
+                    made = []
+                    for n, sc, _ in left:
+                        vl.TRACE = ladder[n]["tried"]
+                        made.append(False if time.time() > dl else (premade(n, "bing") or vl.bing_make(sc, t / srow[n]["asset"])))
+                    left = check_all(made, "bing creator", "bing")
+
+            elif step == "grok":
+                if left and (not cfg(t).get("grok_on", True) or vl.GROK_OFF):
+                    skipped("grok", "turned off in the settings (grok_on)" if not cfg(t).get("grok_on", True)
+                            else f"off for this run ({str(vl.GROK_OFF)[:100]})")
+                if left and cfg(t).get("grok_on", True) and not vl.GROK_OFF:   # Grok (owner 2026-12-14): its own signed-in
+                    log(f"AI stills: Grok for {len(left)} scene(s) ...")   # profile, one picture at a time (~50 s each)
+                    made = []
+                    for n, sc, _ in left:
+                        vl.TRACE = ladder[n]["tried"]
+                        part = stage / f"scene_{n:02d}_grok.jpg"
+                        made.append(False if time.time() > dl else promote((n, sc, None), part if vl.grok_make(sc, part) else None))
+                    left = check_all(made, "grok", "grok")
+
+            elif step == "imagebot":
+                c = cfg(t)
+                cap = None if c.get("imagebot_max") is None else int(c.get("imagebot_max"))   # None: no cap (owner 2026-12-16)
+                if left and (not c.get("imagebot_enabled", True) or vl.IMAGEBOT_OFF or (cap is not None and ib_used[0] >= cap)):
+                    skipped("imagebot", "turned off in the settings (imagebot_enabled)" if not c.get("imagebot_enabled", True)
+                            else f"off for this run ({str(vl.IMAGEBOT_OFF)[:100]})" if vl.IMAGEBOT_OFF
+                            else f"this video's cap of {cap} ImageBot picture(s) is used")
+                elif left:
+                    # ImageBot (owner 2026-12-15): Grok Bot's ImageBot through the local bridge - one at a time (one app window),
+                    # at most imagebot_max shots per video, each cut at ~3 min; a miss climbs on like any other rung
+                    turns = imagebot_turns([x[0] for x in left], cap, ib_used[0])   # the cap is per VIDEO
+                    log(f"AI stills: ImageBot for {sum(turns.values())} of {len(left)} scene(s) ...")
+                    asks = [(n, sc, stage / f"scene_{n:02d}_imagebot.jpg") for n, sc, _ in left if turns[n]]
+                    for n, sc, _ in left:
+                        if not turns[n]:
+                            ladder[n]["tried"].append(f"imagebot: skipped - this video's cap of {cap} ImageBot picture(s) is used")
+                    got, pool = {}, {}
+                    if c.get("imagebot_batch", True) and len(asks) > 1:
+                        # Grok Bot's review 2026-12-15: up to 8 shots in ONE ImageBot message instead of one message (~70 s) each
+                        for i in range(0, len(asks), vl.IMAGEBOT_BATCH_MAX):
+                            chunk = asks[i:i + vl.IMAGEBOT_BATCH_MAX]
+                            if vl.IMAGEBOT_OFF or time.time() > dl:   # off, or the step's deadline passed: next rung
+                                for n, _, _ in chunk:
+                                    ladder[n]["tried"].append("imagebot: skipped - " + (f"off for this run ({str(vl.IMAGEBOT_OFF)[:100]})" if vl.IMAGEBOT_OFF else "the step's deadline passed"))
+                                continue
+                            vl.TRACE = trail = []
+                            ib_used[0] += len(chunk)
+                            got.update(vl.imagebot_batch_make(chunk))
+                            if vl.IMAGEBOT_BUSY[0]:   # owner 2026-12-16: a busy lock (Studio has ImageBot) is not a miss and not counted
+                                ib_used[0] -= len(chunk)
+                            for n, _, part in chunk:   # the batch's lines go into every shot's trail it covered
+                                ladder[n]["tried"].extend(trail)
+                                if got.get(n):   # a copy, in case the judge says it fits ANOTHER shot of the batch
+                                    pool[n] = stage / f"scene_{n:02d}_imagebot_pool.jpg"
+                                    shutil.copyfile(part, pool[n])
+                    else:
+                        for n, sc, part in asks:
+                            vl.TRACE = ladder[n]["tried"]
+                            if vl.IMAGEBOT_OFF or time.time() > dl:
+                                vl.TRACE.append("imagebot: skipped - " + (f"off for this run ({str(vl.IMAGEBOT_OFF)[:100]})" if vl.IMAGEBOT_OFF else "the step's deadline passed"))
+                                continue
+                            ib_used[0] += 1
+                            got[n] = vl.imagebot_make(sc, part)
+                            if vl.IMAGEBOT_BUSY[0]:   # a busy lock is not a miss and not counted
+                                ib_used[0] -= 1
+                    made = []
+                    for n, sc, _ in left:
+                        vl.TRACE = ladder[n]["tried"]
+                        part = stage / f"scene_{n:02d}_imagebot.jpg"
+                        made.append(promote((n, sc, None), part if got.get(n) else None))
+                    left = check_all(made, "imagebot", "imagebot")
+                    if pool:
+                        left = swap_pool(t, srow, ladder, meta, left, pool)
+
+            elif step == "stage":
+                nxt = []
+                for n, sc, real in left:
+                    if time.time() > dl:   # the step's deadline passed: the rest go on
+                        nxt.append((n, sc, real))
                         continue
-                    vl.TRACE = trail = []
-                    ib_used[0] += len(chunk)
-                    got.update(vl.imagebot_batch_make(chunk))
-                    if vl.IMAGEBOT_BUSY[0]:   # owner 2026-12-16: a busy lock (Studio has ImageBot) is not a miss and not counted
-                        ib_used[0] -= len(chunk)
-                    for n, _, part in chunk:   # the batch's lines go into every shot's trail it covered
-                        ladder[n]["tried"].extend(trail)
-                        if got.get(n):   # a copy, in case the judge says it fits ANOTHER shot of the batch
-                            pool[n] = stage / f"scene_{n:02d}_imagebot_pool.jpg"
-                            shutil.copyfile(part, pool[n])
-            else:
-                for n, sc, part in asks:
+                    s = srow[n]
                     vl.TRACE = ladder[n]["tried"]
-                    if vl.IMAGEBOT_OFF:
-                        vl.TRACE.append(f"imagebot: skipped - off for this run ({str(vl.IMAGEBOT_OFF)[:100]})")
+                    # owner 2026-12-14: other mediums before giving up - the STAGE 3D scene (every scene, no cap; not for people) and a
+                    # stylized picture (woodcut / courtroom sketch / editorial illustration); a historical scene tries the woodcut first
+                    sty_first = vl.historical(dict(sc, **{k: real.get(k) for k in ("visual",) if real.get(k)}))
+                    if sty_first and _stylized(t, s, sc, real, meta):
                         continue
-                    ib_used[0] += 1
-                    got[n] = vl.imagebot_make(sc, part)
-                    if vl.IMAGEBOT_BUSY[0]:   # a busy lock is not a miss and not counted
-                        ib_used[0] -= 1
-            made = []
-            for n, sc, _ in left:
-                vl.TRACE = ladder[n]["tried"]
-                part = stage / f"scene_{n:02d}_imagebot.jpg"
-                made.append(promote((n, sc, None), part if got.get(n) else None))
-            left = check_all(made, "imagebot", "imagebot")
-            if pool:
-                left = swap_pool(t, srow, ladder, meta, left, pool)
-        for n, sc, real in left:
-            s = srow[n]
-            vl.TRACE = ladder[n]["tried"]
-            # owner 2026-12-14: other mediums before giving up - the STAGE 3D scene (every scene, no cap; not for people) and a
-            # stylized picture (woodcut / courtroom sketch / editorial illustration); a historical scene tries the woodcut first
-            sty_first = vl.historical(dict(sc, **{k: real.get(k) for k in ("visual",) if real.get(k)}))
-            if sty_first and _stylized(t, s, sc, real, meta):
-                continue
-            if not real.get("people") and _stage(t, p, s, sc, meta):   # a 3D scene made in code (STAGE kit; owner, 2026-12-13)
-                vl.TRACE.append("stage: 3D scene made in code")
-                continue
-            if not sty_first and _stylized(t, s, sc, real, meta):
-                continue
-            log(f"[{n:02d}] no rung passed -> Flow")
-            ai_climbed.add(n)
-            flow_n.append(n)
+                    if not real.get("people") and _stage(t, p, s, sc, meta):   # a 3D scene made in code (STAGE kit; owner, 2026-12-13)
+                        vl.TRACE.append("stage: 3D scene made in code")
+                        continue
+                    if not sty_first and _stylized(t, s, sc, real, meta):
+                        continue
+                    nxt.append((n, sc, real))
+                left = nxt
+            return left
+
+        left = run_steps(steps, left, do_step, step_s)
+        if to_flow:
+            for n, sc, real in left:
+                log(f"[{n:02d}] no rung passed -> Flow")
+                ai_climbed.add(n)
+                flow_n.append(n)
+        return left
 
     # owner, 2026-12-12: Koda (the Gemini desktop agent, via the claude-exchange repo) is asked for the scenes no free
     # search could fill - mostly footage of the named people, a few others - and the factory waits for its answers once.
@@ -2100,8 +2245,45 @@ def _visuals(target):
             koda["th"].start()
             log(f"Koda: asked for {len(asked_n)} shot(s) - not waiting; they get AI pictures now, and a fitting Koda clip replaces one later")
 
-    ai_batch(pending)
-    fg._save_meta(t, meta)
+    def koda_use(got, only=None):
+        """Judge Koda's deliveries in `got` (only the beats in `only`, when given) and put a fitting one in place."""
+        import koda_exchange as kx
+        koda.setdefault("done", set())
+        with vl.vision_session("Koda clips"):
+            for n, sc, real in koda["asked"]:
+                if n not in got or (only is not None and n not in only) or n in koda["done"]:
+                    continue
+                koda["done"].add(n)   # one judgement per delivery: pass 3 and the late take never both judge it
+                path, res = got[n]
+                kind = res.get("kind") or "video"   # video / still / made (speed spec item 6; made = AI-made)
+                fr = tmp / "koda_check.jpg"
+                person = (real.get("people") or [""])[0]
+                vl.TRACE = ladder[n]["tried"]
+                if kind == "made" and person:
+                    ok, why = False, "a made image never stands in for a named person"
+                elif kind != "video":
+                    ok, why = vl.check(path, sc["narration"], real.get("visual", ""), person=person,
+                                       avoid=real.get("avoid", ""), ai_made=kind == "made")
+                elif person:
+                    ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
+                else:
+                    dur = vl.clip_duration(path)
+                    ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
+                log(f"[{n:02d}] Koda's {'clip' if kind == 'video' else 'made image' if kind == 'made' else 'still'}: {why}")
+                if not ok:
+                    continue
+                text = _set_video_tag(t, n, kind == "video")
+                text, rows_now = _rows(t)
+                sv = next(r for r in rows_now if r["n"] == n)
+                if not fg._save_asset(t, meta, {"n": n, "mode": sv["mode"], "asset": sv["asset"], "hash": sv["hash"]},
+                                      Path(path).read_bytes(), "koda made" if kind == "made" else "stock"):
+                    continue
+                meta[sv["asset"]]["credit"] = kx.credit(res, kind)
+                meta[sv["asset"]]["via"] = "koda"
+                meta[sv["asset"]]["origin"] = "made" if kind == "made" else "found"
+                credits.append(kx.credit(res, kind))
+                log(f"[{n:02d}] Koda's {kind} " + ("locks the beat (pass 3)" if only is not None else "replaces the AI picture"))
+        fg._save_meta(t, meta)
 
     def koda_take():   # the Koda answers that came while the rest ran (a short grace, never the full wait)
         if not koda.get("th"):
@@ -2109,44 +2291,32 @@ def _visuals(target):
         koda["th"].join(KODA_GRACE_S)
         koda["stop"].set()
         koda["th"].join(30)
-        got = dict(koda["got"])
+        got = {k: v for k, v in dict(koda["got"]).items() if k not in koda.get("done", set())}
         if not got:
-            log("Koda: no fitting answer in time - the AI pictures stand")
+            log("Koda: no new fitting answer in time - the pictures stand")
             return
-        with vl.vision_session("Koda clips"):
-                for n, sc, real in koda["asked"]:
-                    if n not in got:
-                        continue
-                    path, res = got[n]
-                    kind = res.get("kind") or "video"   # video / still / made (speed spec item 6; made = AI-made)
-                    fr = tmp / "koda_check.jpg"
-                    person = (real.get("people") or [""])[0]
-                    vl.TRACE = ladder[n]["tried"]
-                    if kind == "made" and person:
-                        ok, why = False, "a made image never stands in for a named person"
-                    elif kind != "video":
-                        ok, why = vl.check(path, sc["narration"], real.get("visual", ""), person=person,
-                                           avoid=real.get("avoid", ""), ai_made=kind == "made")
-                    elif person:
-                        ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
-                    else:
-                        dur = vl.clip_duration(path)
-                        ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
-                    log(f"[{n:02d}] Koda's {'clip' if kind == 'video' else 'made image' if kind == 'made' else 'still'}: {why}")
-                    if not ok:
-                        continue
-                    text = _set_video_tag(t, n, kind == "video")
-                    text, rows_now = _rows(t)
-                    sv = next(r for r in rows_now if r["n"] == n)
-                    if not fg._save_asset(t, meta, {"n": n, "mode": sv["mode"], "asset": sv["asset"], "hash": sv["hash"]},
-                                          Path(path).read_bytes(), "koda made" if kind == "made" else "stock"):
-                        continue
-                    meta[sv["asset"]]["credit"] = kx.credit(res, kind)
-                    meta[sv["asset"]]["via"] = "koda"
-                    meta[sv["asset"]]["origin"] = "made" if kind == "made" else "found"
-                    credits.append(kx.credit(res, kind))
-                    log(f"[{n:02d}] Koda's {kind} replaces the AI picture")
-        fg._save_meta(t, meta)
+        koda_use(got)
+
+    # pass 2 ends with FLUX (Cloudflare), for every beat still open; nothing goes to Flow yet
+    pending = ai_batch(pending, steps=("cloudflare",), to_flow=False)
+    fg._save_meta(t, meta)
+    rows_now = _rows(t)[1]
+    mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 2, ladder, lambda n: last_reject(ladder[n]["tried"]))
+    # pass 3, revisit: only what arrived since pass 1 - Koda's deliveries so far, for the beats still open (no wait)
+    if koda.get("asked") and pending:
+        arrived = pass3_arrivals(koda["got"], pending, koda.get("done", ()))
+        if arrived:
+            log(f"pass 3: {len(arrived)} Koda delivery(ies) arrived for open beats - judging them")
+            koda_use(arrived, set(arrived))
+    rows_now = _rows(t)[1]
+    pending = [x for x in pending if not _have(meta, t, next(r for r in rows_now if r["n"] == x[0]))]
+    mark_passes(rows_now, lambda r: _have(meta, t, r), passes, 3, ladder, lambda n: last_reject(ladder[n]["tried"]))
+    # pass 4: the remaining rungs quickest first by measured median, each with a hard deadline; then Flow
+    order, med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"))
+    if pending:
+        log(f"pass 4: {len(pending)} beat(s); order by measured median: " + ", ".join(f"{k} {med[k]} s" for k in order))
+    ai_batch(pending, steps=order)
+    fg._save_meta(t, meta)
 
     made_video = 0
     if flow_n and os.environ.get("TOPIC_NO_FLOW"):
@@ -2257,6 +2427,11 @@ def _visuals(target):
     for s in rows:   # which rung fired for each beat (Flow and the stand-in included)
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
         ladder.setdefault(s["n"], {"tried": []})["fired"] = src
+    # pass 4 ends here: every beat is locked now - or at the lit card, the floor (speed spec item 4)
+    mark_passes(rows, lambda r: _have(meta, t, r), passes, 4, ladder)
+    for s in rows:
+        if (meta.get(s["asset"]) or {}).get("source") == "card":
+            ladder[s["n"]]["state"] = "card"
     (t / "ladder.json").write_text(json.dumps({str(k): v for k, v in sorted(ladder.items())}, indent=1), encoding="utf-8")
     # every scene IN this video is credited, also those picked by an earlier run (2026-12-07: a rebuild lost them)
     credits = [(meta.get(s["asset"]) or {}).get("credit") for s in rows if (meta.get(s["asset"]) or {}).get("credit")] + credits

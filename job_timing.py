@@ -90,14 +90,15 @@ class Recorder:
         return _P()
 
     # --- report --------------------------------------------------------------------------------------------------
-    def data(self, ladder=None, extra=None, judge=None, trips=None):
+    def data(self, ladder=None, extra=None, judge=None, trips=None, passes=None):
         return {"job": self.job, "started": self.t0, "visuals_s": round(time.time() - self.t0, 1),
                 "phases": dict(self.phases), "calls": list(self.calls),
                 "fired": {str(k): (v or {}).get("fired") for k, v in (ladder or {}).items()},
-                "stages": dict(extra or {}), "judge": dict(judge or {}), "trips": list(trips or [])}
+                "stages": dict(extra or {}), "judge": dict(judge or {}), "trips": list(trips or []),
+                "passes": {str(k): v for k, v in (passes or {}).items()}}
 
-    def save(self, ladder=None, extra=None, judge=None, trips=None):
-        d = self.data(ladder, extra, judge, trips)
+    def save(self, ladder=None, extra=None, judge=None, trips=None, passes=None):
+        d = self.data(ladder, extra, judge, trips, passes)
         old = load(self.t)
         if old.get("job") == self.job:   # keep stages another process added (plan time)
             d["stages"] = dict(old.get("stages") or {}, **d["stages"])
