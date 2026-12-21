@@ -2475,6 +2475,7 @@ def _visuals(target):
                                        lambda n: last_reject(ladder[n]["tried"])), rows_now, meta),
                 "the beat locked in pass 3")
     # pass 4: the remaining rungs quickest first by measured median, each with a hard deadline; then Flow
+    p4_t0 = time.time()   # owner 2026-12-21: each scene's time is shown beside its picture ("took N secs")
     src4 = {}
     order, med = pass4_order(t, (TIMING.get("rec").calls if TIMING.get("rec") else ()), job=jt.load(t).get("job"), sources=src4)
     if pending:
@@ -2588,9 +2589,21 @@ def _visuals(target):
             log(f"[{s['n']:02d}] last frame of the clip " + ("pulled again" if ok else "still not readable"))
     fg._save_meta(t, meta)
     rows = write_storyboard(text, t)
+    pend4 = {x[0] for x in pending}
     for s in rows:   # which rung fired for each beat (Flow and the stand-in included)
         src = (meta.get(s["asset"]) or {}).get("source", "missing")
         ladder.setdefault(s["n"], {"tried": []})["fired"] = src
+        # owner 2026-12-21 ("the popup should also show ... the time it took"): the beat's own work in passes 1-3 (a wait
+        # for someone else's GPU not counted), plus, for a beat finished in pass 4, the time from pass 4's start to its lock
+        took = spent.get(s["n"], 0.0)
+        if s["n"] in pend4:
+            try:
+                lock = time.mktime(time.strptime((meta.get(s["asset"]) or {}).get("ts") or "", "%Y-%m-%d %H:%M:%S"))
+                took += max(0.0, lock - p4_t0)
+            except (ValueError, OverflowError):
+                pass
+        if took > 0:
+            ladder[s["n"]]["secs"] = round(took, 1)
     # pass 4 ends here: every beat is locked now - or at the lit card, the floor (speed spec item 4)
     mark_passes(rows, lambda r: _have(meta, t, r), passes, 4, ladder)
     koda_cancel(None, "the job's pictures are done")
