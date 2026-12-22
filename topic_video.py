@@ -2011,6 +2011,45 @@ def _visuals(target):
     spent = {}   # beat -> seconds of its OWN work in passes 1-3 (BEAT_BUDGET_S)
     open1 = []   # the beats pass 1 left open
 
+    def koda_use(got, only=None):
+        """Judge Koda's deliveries in `got` (only the beats in `only`, when given) and put a fitting one in place."""
+        import koda_exchange as kx
+        with vl.vision_session("Koda clips"):
+            for n, sc, real in koda["asked"]:
+                if n not in got or (only is not None and n not in only) or n in koda["done"]:
+                    continue
+                koda["done"].add(n)   # one judgement per delivery: pass 3 and the late take never both judge it
+                path, res = got[n]
+                kind = res.get("kind") or "video"   # video / still / made (speed spec item 6; made = AI-made)
+                fr = tmp / "koda_check.jpg"
+                person = (real.get("people") or [""])[0]
+                vl.TRACE = ladder[n]["tried"]
+                if kind == "made" and person:
+                    ok, why = False, "a made image never stands in for a named person"
+                elif kind != "video":
+                    ok, why = vl.check(path, sc["narration"], real.get("visual", ""), person=person,
+                                       avoid=real.get("avoid", ""), ai_made=kind == "made")
+                elif person:
+                    ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
+                else:
+                    dur = vl.clip_duration(path)
+                    ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
+                log(f"[{n:02d}] Koda's {'clip' if kind == 'video' else 'made image' if kind == 'made' else 'still'}: {why}")
+                if not ok:
+                    continue
+                text = _set_video_tag(t, n, kind == "video")
+                text, rows_now = _rows(t)
+                sv = next(r for r in rows_now if r["n"] == n)
+                if not fg._save_asset(t, meta, {"n": n, "mode": sv["mode"], "asset": sv["asset"], "hash": sv["hash"]},
+                                      Path(path).read_bytes(), "koda made" if kind == "made" else "stock"):
+                    continue
+                meta[sv["asset"]]["credit"] = kx.credit(res, kind)
+                meta[sv["asset"]]["via"] = "koda"
+                meta[sv["asset"]]["origin"] = "made" if kind == "made" else "found"
+                credits.append(kx.credit(res, kind))
+                log(f"[{n:02d}] Koda's {kind} " + ("locks the beat" if n not in passes else "replaces the AI picture"))
+        fg._save_meta(t, meta)
+
     def real_rungs(s, n, sc, real, ready):
         """The free real-picture rungs for one beat, cheapest first -> "locked" / "flow" / "open". ready (pass 1): only
         candidates already on disk are judged - nothing is searched or downloaded (visual_ladder.READY_ONLY)."""
@@ -2042,7 +2081,18 @@ def _visuals(target):
                 credits.append(c["credit"])
                 return "locked"
             if cand.is_file(): cand.unlink()
-        c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
+        c = None
+        if not cfg(t).get("own_stock_search", False):
+            # Tariq 2026-12-21: ALL stock requests go to Koda (asked at the plan step); the stock rung takes her delivery,
+            # never a keyword search of our own (its picks rarely matched the narration). Rung order unchanged.
+            if n in koda["got"] and n not in koda["done"]:
+                koda_use(koda["got"], {n})
+                if _have(meta, t, next(r for r in _rows(t)[1] if r["n"] == n)):
+                    return "locked"
+            ladder.setdefault(n, {"tried": []})["tried"].append("stock: Koda only - " + (
+                "her clip did not fit" if n in koda["done"] else "no Koda clip yet"))
+        else:
+            c = vl.stock_video(real, t / f"scene_{n:02d}.mp4", ask, tmp)
         if c:
             if s["mode"] != "video":
                 text = _set_video_tag(t, n, True)
@@ -2396,44 +2446,6 @@ def _visuals(target):
             koda_collect(batch, t_sent)
             log(f"Koda: asked for {len(batch['requests'])} more shot(s) - not waiting")
 
-    def koda_use(got, only=None):
-        """Judge Koda's deliveries in `got` (only the beats in `only`, when given) and put a fitting one in place."""
-        import koda_exchange as kx
-        with vl.vision_session("Koda clips"):
-            for n, sc, real in koda["asked"]:
-                if n not in got or (only is not None and n not in only) or n in koda["done"]:
-                    continue
-                koda["done"].add(n)   # one judgement per delivery: pass 3 and the late take never both judge it
-                path, res = got[n]
-                kind = res.get("kind") or "video"   # video / still / made (speed spec item 6; made = AI-made)
-                fr = tmp / "koda_check.jpg"
-                person = (real.get("people") or [""])[0]
-                vl.TRACE = ladder[n]["tried"]
-                if kind == "made" and person:
-                    ok, why = False, "a made image never stands in for a named person"
-                elif kind != "video":
-                    ok, why = vl.check(path, sc["narration"], real.get("visual", ""), person=person,
-                                       avoid=real.get("avoid", ""), ai_made=kind == "made")
-                elif person:
-                    ok, why = (vl._frame(path, 1.5, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), person=person, avoid=real.get("avoid", ""))) or (False, "no frame")
-                else:
-                    dur = vl.clip_duration(path)
-                    ok, why = (vl.clip_sheet(path, dur, fr) and vl.check(fr, sc["narration"], real.get("visual", ""), avoid=real.get("avoid", ""), clip=True)) or (False, "no frame")
-                log(f"[{n:02d}] Koda's {'clip' if kind == 'video' else 'made image' if kind == 'made' else 'still'}: {why}")
-                if not ok:
-                    continue
-                text = _set_video_tag(t, n, kind == "video")
-                text, rows_now = _rows(t)
-                sv = next(r for r in rows_now if r["n"] == n)
-                if not fg._save_asset(t, meta, {"n": n, "mode": sv["mode"], "asset": sv["asset"], "hash": sv["hash"]},
-                                      Path(path).read_bytes(), "koda made" if kind == "made" else "stock"):
-                    continue
-                meta[sv["asset"]]["credit"] = kx.credit(res, kind)
-                meta[sv["asset"]]["via"] = "koda"
-                meta[sv["asset"]]["origin"] = "made" if kind == "made" else "found"
-                credits.append(kx.credit(res, kind))
-                log(f"[{n:02d}] Koda's {kind} " + ("locks the beat" if n not in passes else "replaces the AI picture"))
-        fg._save_meta(t, meta)
 
     def koda_take():   # the Koda answers that came while the rest ran (a short grace, never the full wait)
         if not koda["ths"]:
